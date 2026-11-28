@@ -2,8 +2,8 @@
 # Builds Verifier's images and deploys them to the k3s cluster from main.tf.
 #
 # Run on the app server, in a clone of the repo:
-#   DEEPSEEK_API_KEY=... OPENAI_API_KEY=... ./scripts/k3s-deploy.sh
-# Keys left unset keep their current values. To also create a login:
+#   ./scripts/k3s-deploy.sh
+# API keys come from SSM; set DEEPSEEK_API_KEY / OPENAI_API_KEY to override. To also create a login:
 #   ADMIN_EMAIL=you@example.com ADMIN_PASSWORD=... ./scripts/k3s-deploy.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -25,10 +25,10 @@ docker build -t $PUSH/verifier-worker:$TAG worker
 for image in api dashboard worker; do docker push $PUSH/verifier-$image:$TAG; done
 
 echo "==> Secret"
-existing() { kubectl -n $NS get secret verifier-env -o "jsonpath={.data.$1}" 2>/dev/null | base64 -d || true; }
-DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-$(existing DEEPSEEK_API_KEY)}
-OPENAI_API_KEY=${OPENAI_API_KEY:-$(existing OPENAI_API_KEY)}
 param() { aws ssm get-parameter --region "$S3_REGION" --name "/verifier/$1" --with-decryption --query Parameter.Value --output text; }
+# API keys: environment variable if set, otherwise SSM (/verifier/deepseek-api-key, /verifier/openai-api-key)
+DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-$(param deepseek-api-key 2>/dev/null || true)}
+OPENAI_API_KEY=${OPENAI_API_KEY:-$(param openai-api-key 2>/dev/null || true)}
 DATABASE_URL=$(param database-url)
 POSTGRES_PASSWORD=$(param db-password)
 kubectl -n $NS create secret generic verifier-env \

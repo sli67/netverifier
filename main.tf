@@ -154,7 +154,7 @@ resource "aws_iam_role_policy" "app" {
     Statement = [
       { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], Resource = "${aws_s3_bucket.main.arn}/*" },
       { Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.main.arn },
-      { Effect = "Allow", Action = "ssm:GetParameter", Resource = [aws_ssm_parameter.database_url.arn, aws_ssm_parameter.db_password.arn] },
+      { Effect = "Allow", Action = "ssm:GetParameter", Resource = "arn:aws:ssm:${var.region}:${data.aws_caller_identity.me.account_id}:parameter/verifier/*" },
     ]
   })
 }
