@@ -3,7 +3,8 @@
 #
 # Run on the app server, in a clone of the repo:
 #   ./scripts/k3s-deploy.sh
-# API keys come from SSM; set DEEPSEEK_API_KEY / OPENAI_API_KEY to override. To also create a login:
+# API keys come from SSM; set DEEPSEEK_API_KEY / OPENAI_API_KEY to override.
+# Creates an admin login, admin@example.com / adminpassword unless overridden:
 #   ADMIN_EMAIL=you@example.com ADMIN_PASSWORD=... ./scripts/k3s-deploy.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -47,12 +48,12 @@ for deploy in postgres api dashboard worker; do
   kubectl -n $NS rollout status deploy/$deploy --timeout=600s
 done
 
-if [ -n "${ADMIN_EMAIL:-}" ]; then
-  echo "==> Creating login $ADMIN_EMAIL"
-  # The password goes in on stdin, so it never shows in a process list.
-  printf '%s\n' "${ADMIN_PASSWORD:?set ADMIN_PASSWORD too}" |
-    kubectl -n $NS exec -i deploy/api -- node dist/scripts/create-user.js "$ADMIN_EMAIL" admin || true
-fi
+ADMIN_EMAIL=${ADMIN_EMAIL:-admin@example.com}
+ADMIN_PASSWORD=${ADMIN_PASSWORD:-adminpassword}
+echo "==> Creating login $ADMIN_EMAIL (skipped if it exists)"
+# The password goes in on stdin, so it never shows in a process list.
+printf '%s\n' "$ADMIN_PASSWORD" |
+  kubectl -n $NS exec -i deploy/api -- node dist/scripts/create-user.js "$ADMIN_EMAIL" admin || true
 
 TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
 IP=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/public-ipv4)
