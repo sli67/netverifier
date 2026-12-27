@@ -8,7 +8,8 @@ each step starts and finishes.
 import hashlib
 import logging
 import tempfile
-from functools import cache
+from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -156,12 +157,15 @@ def run(config: Config, conn: psycopg.Connection, s3, job: Job, model: BaseChatM
                 return "The investigation used all its steps without reaching findings.", []
 
         def repair(task: str, try_change: Any, show_forwarding: Any, max_calls: int) -> tuple[str, list[dict[str, Any]]]:
-            return agent.repair(model, ctx, task, try_change, show_forwarding, max_calls,
+            return agent.repair(model, live, task, try_change, show_forwarding, max_calls,
                                 lambda update: jobs.set_progress(side, job, update))
 
-        @cache
-        def paths() -> forwarding.Forwarding:
-            return forwarding.Forwarding(bf, base)
+        # What a repair's lookups show: its working copy, starting from the current configs.
+        live = replace(ctx)
+
+        @lru_cache(maxsize=2)
+        def paths(snapshot: str) -> forwarding.Forwarding:
+            return forwarding.Forwarding(bf, snapshot)
 
         def make_candidate(number: int, new_files: dict[str, str], summary: str, diff: str) -> dict[str, Any]:
             entries = []
@@ -207,7 +211,8 @@ def run(config: Config, conn: psycopg.Connection, s3, job: Job, model: BaseChatM
             ),
             make_candidate=make_candidate,
             repair=repair,
-            show_forwarding=lambda prefix: paths().table(prefix),
+            look_at=lambda new_files, candidate: live.look_at(new_files, candidate, ctx),
+            show_forwarding=lambda prefix: paths(live.snapshot or base).table(prefix),
             progress=publish,
             describe=lambda name: agent.describe_structure(ctx, name),
             code_findings=lambda name: checks.unreachable_filter_lines(bf, base, name),

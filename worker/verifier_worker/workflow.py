@@ -49,7 +49,7 @@ PLAN_CALLS = 3
 MAX_QUESTIONS = 3
 MAX_ROUNDS = 3
 # Model turns in one repair conversation.
-REPAIR_CALLS = 18
+REPAIR_CALLS = 30
 # Lines of check results shown to the model at once.
 MAX_RESULT_LINES = 40
 # Times a person may send the checks back to be rewritten.
@@ -187,7 +187,9 @@ class Deps:
     make_candidate: Callable[[int, dict[str, str], str, str], dict[str, Any]]
     # repair(task, try_change, show_forwarding, max_calls) runs the repair conversation. None: use propose instead.
     repair: Callable[..., tuple[str, list[dict[str, Any]]]] | None = None
-    # show_forwarding(prefix): what every device does with a prefix now.
+    # look_at(files, candidate) points the repair's lookups at its working copy. None: the original.
+    look_at: Callable[[dict[str, str], dict[str, Any] | None], None] = lambda files, candidate: None
+    # show_forwarding(prefix): what every device does with a prefix in what lookups show.
     show_forwarding: Callable[[str], str] = lambda prefix: "Not available."
     # progress(stage) records which step has started.
     progress: Callable[[str], None] = lambda stage: None
@@ -282,6 +284,19 @@ def _listed_checks(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _passed_indices(results):
     return {r["index"] for r in results if r["status"] == "pass"}
+
+
+def _best_partial(attempts: list[dict[str, Any]], baseline: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The failed attempt that gained the most checks. One without unwanted side effects always comes first."""
+    before = _passed_indices(baseline)
+
+    def rank(a: dict[str, Any]) -> tuple[bool, int]:
+        now = _passed_indices(a["validation"])
+        clean = before <= now and all(e["status"] != "fail" for e in a["side_effects"])
+        return clean, len(now)
+
+    better = [a for a in attempts if "validation" in a and len(_passed_indices(a["validation"])) > len(before)]
+    return max(better, key=rank, default=None)
 
 
 def apply_edits(files: dict[str, str], edits: list[Edit]) -> tuple[dict[str, str], list[str]]:
@@ -765,6 +780,7 @@ Working files to edit:
                 return "No edits were applied. Correct these and send all of this try's edits again:\n" + "\n".join(problems), False
             if files == deps.files:
                 working = files
+                deps.look_at(files, None)
                 return "The working copy is now identical to the original files.", False
             number = len(attempts) + 1
             diff = unified_diff(deps.files, files)
@@ -777,6 +793,7 @@ Working files to edit:
             attempt = judge(state, {"round": number, "summary": summary, "diff": diff, **stored})
             attempts.append(attempt)
             working = files
+            deps.look_at(files, stored)
             before, now = _passed_indices(state["baseline"]), _passed_indices(attempt["validation"])
             lines = [f"Try {number}: {len(now)} of {len(state['checks'])} requested properties hold (originally {len(before)})."]
             if broken := before - now:
@@ -816,16 +833,19 @@ How to work:
 - Work from the symptom to the device where forwarding first goes wrong (show_forwarding, routes, sessions and adjacencies), then read that device's configuration and compare it with its neighbors and with peers in the same role. The listed properties are a sample of what is broken.
 - Prefer evidence that something is inconsistent: two ends of a link or session that disagree, an identifier used twice, a statement every comparable device has and one lacks, a definition that nothing uses any more.
 - When restoring something that is missing, copy the form that comparable devices use.
-- Call try_change as soon as you have a well-supported mistake. Keep what helps and take back what does not. Change nothing else. The other tools always show the original files and network, not your working copy.
-- You have {REPAIR_CALLS} turns in total. Make independent lookups together in one turn, and try a change by about the middle.
+- Call try_change as soon as you have a well-supported mistake. Keep what helps and take back what does not. Change nothing else. After each try, the other tools show the files and network with your edits so far, so look again before the next one.
+- You have {REPAIR_CALLS} turns in total. Make independent lookups together in one turn, and try a change within the first third.
 - {UNTRUSTED}"""
         summary, steps = deps.repair(task, try_change, deps.show_forwarding, REPAIR_CALLS)
         if not attempts:
             attempts.append({"round": 1, "summary": summary, "passed": False, "problem": "The repair ended without a change to check."})
         # Only the last attempt can go to approval. A passing one outranks later experiments.
-        if passing is not None and not attempts[-1]["passed"]:
-            attempts.remove(passing)
-            attempts.append(passing)
+        # Without one, the best partial repair goes last, so a person can see what it achieved.
+        final = passing or _best_partial(attempts, state["baseline"])
+        if final is not None:
+            final["partial"] = not final["passed"]
+            attempts.remove(final)
+            attempts.append(final)
         return {"attempts": attempts, "candidate": None, "findings": summary, "steps": steps}
 
     def after_validate(state: RunState) -> str:
@@ -857,6 +877,9 @@ How to work:
         elif attempts:
             outcome = "not_validated"
             headline = f"No proposed change passed validation after {len(attempts)} attempt(s)."
+            if attempts[-1].get("partial"):
+                met = len(_passed_indices(attempts[-1]["validation"]))
+                headline += f" The best one is incomplete: it meets {met} of {len(results)} check(s)."
         elif failing:
             outcome = "violated"
             headline = f"{failing} of {len(results)} check(s) do not hold on the current configs."

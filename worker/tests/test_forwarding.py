@@ -108,7 +108,7 @@ class World:
     """The file says which properties hold: 'good' anywhere in it meets the check, 'harm' loses a path."""
 
     def __init__(self, script):
-        self.script, self.asked, self.seen = script, [], []
+        self.script, self.asked, self.seen, self.looked = script, [], [], []
 
     def deps(self):
         def run_checks(specs, candidate):
@@ -136,7 +136,8 @@ class World:
         return workflow.Deps(
             ask=no_model, investigate=no_model, files={"a.cfg": "bad\nkeep\n"}, parsed_files=[dict(path="a.cfg", status="PASSED", format="x", nodes=["a"])],
             inventory={n: {"filters": [], "policies": [], "interfaces": []} for n in "ab"},
-            run_checks=run_checks, side_effects=side_effects, make_candidate=make_candidate, repair=repair)
+            run_checks=run_checks, side_effects=side_effects, make_candidate=make_candidate, repair=repair,
+            look_at=lambda files, c: self.looked.append((files["a.cfg"], c and c["snapshot"])))
 
     def run(self):
         from langgraph.checkpoint.memory import InMemorySaver
@@ -256,9 +257,71 @@ def test_answering_without_a_passing_change_is_sent_back(monkeypatch):
 def test_a_repair_that_only_looks_is_told_to_try(monkeypatch):
     model, _ = converse(monkeypatch, [LOOK] * 5 + [TRY, "done"], [True], calls=8)
     assert "Call try_change now" in model.prompts[4][-1].content
-    assert "Same result" in model.prompts[2][-1].content
+    assert any("Same result" in str(m.content) for m in model.prompts[2])
 
 
 def test_a_repair_ends_soon_after_passing(monkeypatch):
     model, (_, steps) = converse(monkeypatch, [TRY] + [LOOK] * 7, [True], calls=8)
     assert len(model.prompts) == 3
+
+
+def test_lookups_follow_the_working_copy():
+    world = World([([("keep", "kept")], False), ([("missing", "x")], False), ([("kept", "keep")], False)])
+    world.run()
+    (first, snapshot), back = world.looked  # the rejected edit in between moved nothing
+    assert "kept" in first and snapshot and back == ("bad\nkeep\n", None)
+
+
+def test_context_shows_the_working_copy_and_returns_to_the_original():
+    from dataclasses import replace
+
+    from verifier_worker import agent
+
+    asked = []
+
+    class Batfish:
+        class q:
+            @staticmethod
+            def routes():
+                class Answer:
+                    def answer(self, **kwargs):
+                        import pandas as pd
+
+                        asked.append(kwargs)
+                        return type("F", (), {"frame": lambda s: pd.DataFrame({"x": [1]})})()
+                return Answer()
+
+    ctx = agent.Context("s", {"a.cfg": "old"}, [], None, Batfish())
+    live = replace(ctx)
+    tools = {t.name: t for t in agent.build_tools(live)}
+    live.look_at({"a.cfg": "new"}, {"snapshot": "try1", "report": {"files": []}}, ctx)
+    assert "new" in tools["read_config"].invoke({"path": "a.cfg"}) and ctx.files == {"a.cfg": "old"}
+    tools["batfish_question"].invoke({"question": "routes"})
+    live.look_at(ctx.files, None, ctx)
+    assert "old" in tools["read_config"].invoke({"path": "a.cfg"})
+    tools["batfish_question"].invoke({"question": "routes"})
+    assert asked == [{"snapshot": "try1"}, {}]
+
+
+def test_a_lookup_runs_again_after_a_try(monkeypatch):
+    model, _ = converse(monkeypatch, [LOOK, TRY, LOOK, TRY, "done"], [False, True])
+    assert model.prompts[3][-1].content == f"graph {NET}"
+
+
+def _tried(round, held, harm=False):
+    return dict(round=round, passed=False, side_effects=[dict(status="fail" if harm else "pass")],
+                validation=[dict(index=i, status="pass" if i in held else "fail") for i in range(4)])
+
+
+def test_the_best_partial_repair_is_kept():
+    start = _tried(0, {0})["validation"]
+    tries = [_tried(1, {0, 1}), _tried(2, {0, 1, 2}), _tried(3, {0, 1, 2}, harm=True), _tried(4, {1, 2, 3}), dict(round=5, passed=False)]
+    assert workflow._best_partial(tries, start)["round"] == 2
+    assert workflow._best_partial([_tried(1, {0}), dict(round=2, passed=False)], start) is None
+
+
+def test_a_partial_repair_is_shown_but_never_offered():
+    state = World([([("bad", "good harm")], False), ([("harm", "harm more")], False)]).run()
+    last = state.values["attempts"][-1]
+    assert state.next == () and state.values["outcome"] == "not_validated"
+    assert last["round"] == 1 and last["partial"] and "incomplete: it meets 3 of 3" in state.values["headline"]

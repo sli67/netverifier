@@ -177,12 +177,24 @@ class Context:
     dataplane_error: str | None = None
     # Devices, links and BGP neighbors, computed by code (network.render). Empty if unavailable.
     overview: str = ""
+    # The Batfish model that lookups ask about. None: the session's own, the current configs.
+    snapshot: str | None = None
+
+    def look_at(self, files: dict[str, str], candidate: dict[str, Any] | None, original: "Context") -> None:
+        """Point later lookups at a repair's working copy, or back at the original when candidate is None."""
+        self.files = files
+        self.snapshot = candidate["snapshot"] if candidate else original.snapshot
+        self.parsed_files = candidate["report"]["files"] if candidate else original.parsed_files
 
 
 def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + "\n[output truncated]"
+
+
+def _where(ctx: "Context") -> dict[str, str]:
+    return {"snapshot": ctx.snapshot} if ctx.snapshot else {}
 
 
 def describe_structure(ctx: "Context", name: str, kind: str | None = None) -> str:
@@ -196,8 +208,8 @@ def describe_structure(ctx: "Context", name: str, kind: str | None = None) -> st
         kwargs: dict[str, Any] = {"names": name}
         if kind:
             kwargs["types"] = kind
-        defined = ctx.batfish.q.definedStructures(**kwargs).answer().frame()
-        referenced = ctx.batfish.q.referencedStructures(**kwargs).answer().frame()
+        defined = ctx.batfish.q.definedStructures(**kwargs).answer(**_where(ctx)).frame()
+        referenced = ctx.batfish.q.referencedStructures(**kwargs).answer(**_where(ctx)).frame()
     except Exception as error:  # noqa: BLE001 - returned to the model so it can fall back to search_configs
         return f"Error asking Batfish about {name!r}: {type(error).__name__}: {error}"[:500]
     if defined.empty and referenced.empty:
@@ -315,7 +327,7 @@ def build_tools(ctx: Context) -> list:
         try:
             devices = {n for f in ctx.parsed_files for n in f.get("nodes", [])}
             arguments = _coerce(params, specifiers.arguments(parameters or {}, devices))
-            frame = getattr(ctx.batfish.q, question)(**arguments).answer().frame()
+            frame = getattr(ctx.batfish.q, question)(**arguments).answer(**_where(ctx)).frame()
         except Exception as error:  # noqa: BLE001 - returned to the model so it can fix the call
             message = f"Error running {question}: {type(error).__name__}: {error}"
             if params:
@@ -592,11 +604,12 @@ def repair(
         tried = True
         verdict, ok = try_change(summary, [e.model_dump() for e in edits], start_over)
         passed = passed or ok
+        seen.clear()  # the working copy may have changed, so the same lookup can answer differently
         return _truncate(verdict, MAX_STRUCTURE_OUTPUT_CHARS)
 
     @tool("show_forwarding")
     def forwarding(prefix: str) -> str:
-        """What every device does with one exact prefix in the original snapshot: next-hop devices and where paths end."""
+        """What every device does with one exact prefix in the working copy: next-hop devices and where paths end."""
         return _truncate(show_forwarding(prefix))
 
     tried = passed = False
@@ -641,7 +654,7 @@ def repair(
             since_pass += 1
             if since_pass > MAX_TURNS_AFTER_PASS:
                 break
-        elif left and (left <= 2 or (not tried and left <= max_calls // 2)):
+        elif left and (left <= 2 or (not tried and turn >= max_calls // 3)):
             messages.append(HumanMessage(
                 f"{left} turns left and no change has passed. Call try_change now with the correction your evidence "
                 "supports best. Its verdict tells you more than another lookup."))
