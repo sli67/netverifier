@@ -80,3 +80,11 @@ def test_overview_finds_links_peers_and_the_most_connected_device():
 
 def test_render_handles_an_empty_view():
     assert network.render(None) == "" and network.render({"devices": []}) == ""
+
+
+def test_render_links_without_descriptions():
+    view = network.overview(BF)
+    for link in view["links"]:
+        link["description"] = ""
+    text = network.render(view)
+    assert "core <-> edge" in text and "described as" not in text

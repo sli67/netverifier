@@ -16,6 +16,8 @@ from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from pydantic import BaseModel, Field
 
+from . import specifiers
+
 # Each model turn and each round of tool calls is one step.
 MAX_STEPS = 80
 MAX_HISTORY_MESSAGES = 30
@@ -303,7 +305,8 @@ def build_tools(ctx: Context) -> list:
             return f"Error: {question!r} is not available. Available: {', '.join(sorted(ALLOWED_QUESTIONS))}"
         params = question_parameters(ctx.batfish, question)
         try:
-            arguments = _coerce(params, parameters or {})
+            devices = {n for f in ctx.parsed_files for n in f.get("nodes", [])}
+            arguments = _coerce(params, specifiers.arguments(parameters or {}, devices))
             frame = getattr(ctx.batfish.q, question)(**arguments).answer().frame()
         except Exception as error:  # noqa: BLE001 - returned to the model so it can fix the call
             message = f"Error running {question}: {type(error).__name__}: {error}"
@@ -405,6 +408,21 @@ How to work:
 - Be concise. Lead with the answer."""
 
 
+def reuse_lookup(request, execute):
+    """Reuse successful read-only calls already visible in this graph's transcript."""
+    call = request.tool_call
+    matches = set()
+    for msg in request.state["messages"]:
+        if isinstance(msg, AIMessage):
+            matches.update(c["id"] for c in msg.tool_calls
+                           if c["name"] == call["name"] and c["args"] == call["args"])
+        elif (isinstance(msg, ToolMessage) and msg.tool_call_id in matches
+              and msg.status == "success" and not _text(msg.content).startswith("Error")):
+            return ToolMessage(f"Same result as earlier call {msg.tool_call_id}. Use that evidence.",
+                               name=call["name"], tool_call_id=call["id"])
+    return execute(request)
+
+
 def build_graph(model: BaseChatModel, ctx: Context):
     """The agent loop: the model decides, tools run, and it repeats until the model answers."""
     tools = build_tools(ctx)
@@ -416,7 +434,7 @@ def build_graph(model: BaseChatModel, ctx: Context):
 
     graph = StateGraph(MessagesState)
     graph.add_node("agent", call_model)
-    graph.add_node("tools", ToolNode(tools))
+    graph.add_node("tools", ToolNode(tools, wrap_tool_call=reuse_lookup))
     graph.add_edge(START, "agent")
     graph.add_conditional_edges("agent", tools_condition)
     graph.add_edge("tools", "agent")

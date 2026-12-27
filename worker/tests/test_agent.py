@@ -300,3 +300,48 @@ def test_read_config_takes_several_ranges_and_search_shows_context(ctx):
     first_word = ctx.files[path].splitlines()[1].split()[0]
     found = tools["search_configs"].invoke({"pattern": re.escape(first_word), "context": 1, "path": path})
     assert f"{path}:1-" in found and found.rstrip().endswith("--")
+
+
+def test_repeat_successful_lookup_is_reused_only_within_one_investigation(ctx):
+    args = {"question": "bgpPeerConfiguration", "parameters": {"nodes": "edge1"}}
+    for _ in range(2):
+        model = Scripted(script=[call("batfish_question", args, "one"),
+                                 call("batfish_question", args, "two"), AIMessage("done")])
+        _, steps = agent.reply(model, ctx, [HumanMessage("check peers")])
+        assert "65010" in steps[0]["summary"]
+        assert "Same result as earlier call one" in steps[1]["summary"]
+    assert len(ctx.batfish.calls) == 2
+
+
+def test_failed_lookup_can_be_retried(ctx):
+    args = {"question": "testRoutePolicies", "parameters": {"policies": "OUT"}}
+    model = Scripted(script=[call("batfish_question", args, "one"),
+                             call("batfish_question", args, "two"), AIMessage("done")])
+    _, steps = agent.reply(model, ctx, [HumanMessage("check policy")])
+    assert len(ctx.batfish.calls) == 2
+    assert all(s["summary"].startswith("Error") for s in steps)
+
+
+def test_investigation_saves_the_eighth_call_for_findings(ctx):
+    from verifier_worker import runs
+
+    lookups = [call("search_configs", {"pattern": "bgp"}, f"c{i}") for i in range(7)]
+    model = Scripted(script=[*lookups, AIMessage("Found BGP. Interfaces remain unchecked.")], seen=[])
+    answer, steps = agent.reply(model, ctx, [HumanMessage("inspect")], max_steps=runs.INVESTIGATE_STEPS)
+    assert len(steps) == 7 and len(model.seen) == 8
+    assert model.seen[-1][-1].content == agent.OUT_OF_STEPS
+    assert isinstance(model.seen[-1][-2], ToolMessage)
+    assert answer == "Found BGP. Interfaces remain unchecked."
+
+
+def test_batfish_question_encodes_only_literal_names(ctx):
+    ctx.parsed_files[0]["nodes"] = ["9_edge"]
+    question = tools(ctx)["batfish_question"]
+    for value, expected in [("9_edge", '"9_edge"'), ('"9_edge"', '"9_edge"'), ("/9_.*/", "/9_.*/")]:
+        question.invoke({"question": "bgpPeerConfiguration", "parameters": {"nodes": value}})
+        assert ctx.batfish.calls[-1][1]["nodes"] == expected
+    from verifier_worker import specifiers
+    path = {"startLocation": "@enter(9_edge[eth0])", "endLocation": "9_edge"}
+    result = specifiers.arguments({"pathConstraints": path}, {"9_edge"})
+    assert result["pathConstraints"] == {"startLocation": '@enter("9_edge"[eth0])', "endLocation": '"9_edge"'}
+    assert path["endLocation"] == "9_edge"

@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from . import spaces
+from . import spaces, specifiers
 
 MAX_ITEMS = 8
 
@@ -298,7 +298,7 @@ def _uncovered_flow(bf: Any, base: str, candidate: str, row: Any, relevant: list
     for box in uncovered[:MAX_UNCOVERED_SEARCHES]:
         frame = (
             bf.q.searchFilters(
-                nodes=row["Node"], filters=row["Filter_Name"], headers=HeaderConstraints(**spaces.header_fields(box)), action=target
+                nodes=specifiers.node(row["Node"]), filters=row["Filter_Name"], headers=HeaderConstraints(**spaces.header_fields(box)), action=target
             )
             .answer(snapshot=candidate)
             .frame()
@@ -312,7 +312,7 @@ def _uncovered_flow(bf: Any, base: str, candidate: str, row: Any, relevant: list
         elif getattr(flow, "icmpType", None) is not None:
             fields.update(icmpTypes=[flow.icmpType], icmpCodes=[flow.icmpCode])
         test = (
-            bf.q.testFilters(nodes=row["Node"], filters=row["Filter_Name"], headers=HeaderConstraints(**fields))
+            bf.q.testFilters(nodes=specifiers.node(row["Node"]), filters=row["Filter_Name"], headers=HeaderConstraints(**fields))
             .answer(snapshot=base)
             .frame()
         )
@@ -352,7 +352,7 @@ def _run(bf: Any, check: Check, snapshot: str) -> tuple[bool, str]:
         opposite = "deny" if check.expect == "permit" else "permit"
         for headers in _header_spaces(check):
             frame = (
-                bf.q.searchFilters(nodes=check.node, filters=check.filter, headers=headers, action=opposite)
+                bf.q.searchFilters(nodes=specifiers.node(check.node), filters=check.filter, headers=headers, action=opposite)
                 .answer(snapshot=snapshot)
                 .frame()
             )
@@ -379,7 +379,7 @@ def _run(bf: Any, check: Check, snapshot: str) -> tuple[bool, str]:
         ]
         inputs = BgpRouteConstraints(prefix=prefixes, communities=communities or None)
         frame = (
-            bf.q.searchRoutePolicies(nodes=check.node, policies=check.policy, inputConstraints=inputs, action=opposite)
+            bf.q.searchRoutePolicies(nodes=specifiers.node(check.node), policies=check.policy, inputConstraints=inputs, action=opposite)
             .answer(snapshot=snapshot)
             .frame()
         )
@@ -391,7 +391,7 @@ def _run(bf: Any, check: Check, snapshot: str) -> tuple[bool, str]:
         for constraints, words in _output_violations(check):
             frame = (
                 bf.q.searchRoutePolicies(
-                    nodes=check.node, policies=check.policy, inputConstraints=inputs,
+                    nodes=specifiers.node(check.node), policies=check.policy, inputConstraints=inputs,
                     outputConstraints=BgpRouteConstraints(**constraints), action="permit",
                 )  # fmt: skip
                 .answer(snapshot=snapshot)
@@ -405,14 +405,14 @@ def _run(bf: Any, check: Check, snapshot: str) -> tuple[bool, str]:
         return True, holds + (f"; every permitted route leaves {'; '.join(wanted)}." if wanted else ".")
 
     if check.kind == "route":
-        frame = bf.q.routes(nodes=check.node, network=check.prefix).answer(snapshot=snapshot).frame()
+        frame = bf.q.routes(nodes=specifiers.node(check.node), network=check.prefix).answer(snapshot=snapshot).frame()
         if frame.empty:
             return check.expect == "absent", f"{check.node} has no route for {check.prefix}."
         row = frame.iloc[0]
         return check.expect == "present", f"{check.node} has {row['Protocol']} route {row['Network']} via {row['Next_Hop']}."
 
     if check.kind == "bgp_session":
-        frame = bf.q.bgpSessionStatus(nodes=check.node).answer(snapshot=snapshot).frame()
+        frame = bf.q.bgpSessionStatus(nodes=specifiers.node(check.node)).answer(snapshot=snapshot).frame()
         rows = frame[frame["Remote_IP"].astype(str) == check.remote_ip]
         if rows.empty:
             return False, f"{check.node} has no BGP session configured with {check.remote_ip}."
@@ -422,7 +422,8 @@ def _run(bf: Any, check: Check, snapshot: str) -> tuple[bool, str]:
     if check.kind == "reachability":
         from pybatfish.datamodel.flow import PathConstraints
 
-        start = f"@enter({check.node}[{check.enter_interface}])" if check.enter_interface else check.node
+        device = specifiers.node(check.node)
+        start = f"@enter({device}[{check.enter_interface}])" if check.enter_interface else device
         opposite = "FAILURE" if check.expect == "success" else "SUCCESS"
         for headers in _header_spaces(check):
             frame = (
@@ -618,12 +619,12 @@ def side_effects(
         before, after = inventory_of(bf, base), inventory_of(bf, candidate)
         outside, unrequested, inside = [], [], []
         for node in sorted(changed_nodes):
-            was = {p for p in before.get(node, {}).get("policies", []) if not p.startswith("~")}
-            now = {p for p in after.get(node, {}).get("policies", []) if not p.startswith("~")}
-            for policy in sorted(was | now):
-                if policy in was and policy in now:
+            old_names = {p for p in before.get(node, {}).get("policies", []) if not p.startswith("~")}
+            new_names = {p for p in after.get(node, {}).get("policies", []) if not p.startswith("~")}
+            for policy in sorted(old_names | new_names):
+                if policy in old_names and policy in new_names:
                     frame = (
-                        bf.q.compareRoutePolicies(nodes=node, policy=policy)
+                        bf.q.compareRoutePolicies(nodes=specifiers.node(node), policy=policy)
                         .answer(snapshot=candidate, reference_snapshot=base)
                         .frame()
                     )
@@ -652,7 +653,7 @@ def side_effects(
                             unrequested.append(text + " (no check asked for this)")
                     continue
                 else:
-                    text = f"{node} {policy}: {'removed' if policy in was else 'added'}"
+                    text = f"{node} {policy}: {'removed' if policy in old_names else 'added'}"
                 (inside if (node, policy) in named_policies else outside).append(text)
         if outside or unrequested:
             summary = (

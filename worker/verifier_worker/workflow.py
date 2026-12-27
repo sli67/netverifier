@@ -25,6 +25,7 @@ ask_user, review_checks and approve, and resume in a later job.
 
 import difflib
 import operator
+import re
 from dataclasses import dataclass
 from typing import Annotated, Any, Callable, TypedDict
 
@@ -34,7 +35,11 @@ from pydantic import BaseModel, Field
 
 from . import checks as checks_module
 from .checks import CHECK_GUIDE, Check
+from .structured import CallBudget
 
+# Limit requests per visit. A human reply or review starts a fresh visit.
+CLARIFY_CALLS = 1
+PLAN_CALLS = 3
 MAX_QUESTIONS = 3
 MAX_ROUNDS = 3
 # Times a person may send the checks back to be rewritten.
@@ -52,7 +57,8 @@ class WorkflowError(Exception):
 CHECKABLE = (
     "Batfish can decide only these: whether a named ACL permits or denies a set of packets; whether a named "
     "route-map or routing policy permits or denies the routes in a prefix range (optionally only routes that "
-    "carry, or do not carry, a community); whether a device has a route to a prefix; whether a BGP session is "
+    "carry, or do not carry, a community), including the resulting local preference, MED, communities and AS path; "
+    "whether a device has a route to a prefix; whether a BGP session is "
     "established; whether traffic from a device is delivered."
 )
 NOT_A_CHECK = "This reads as a question for the chat rather than something Batfish can check."
@@ -140,6 +146,9 @@ class RunState(TypedDict, total=False):
     attempts: Annotated[list[dict[str, Any]], operator.add]
     # The proposal being validated. Also holds its Batfish snapshot name and parse report.
     candidate: dict[str, Any] | None
+    # Internal edits for the best validated draft. Never a deployable candidate.
+    draft: list[dict[str, str]]
+    draft_round: int
     outcome: str | None
     headline: str
     decision: dict[str, Any] | None
@@ -149,8 +158,8 @@ class RunState(TypedDict, total=False):
 class Deps:
     """Everything the steps need from outside. Tests replace these with fakes."""
 
-    # ask(schema, system, user) returns an instance of schema from the model.
-    ask: Callable[[type[BaseModel], str, str], Any]
+    # ask(schema, system, user, *, budget=None) returns a validated schema instance.
+    ask: Callable[..., Any]
     # investigate(task) runs the agent loop and returns (findings, steps).
     investigate: Callable[[str], tuple[str, list[dict[str, Any]]]]
     # path -> text of the current configs.
@@ -186,12 +195,40 @@ def _devices(deps: Deps) -> str:
     )
 
 
+# Explicit, global routing freezes survive a mistaken model interpretation.
+# Leave scoped exceptions (e.g. "except on edge") to the normal review path.
+_ROUTING = r"(?:(?:the|all|existing|current) )*(?:routing(?: tables?)?|routes?)"
+_LIST = r"(?:(?:[\w-]+,? ){1,8}(?:and|or) )?"
+_FREEZE = re.compile(
+    rf"\b(?:(?:keep|leave) {_LIST}{_ROUTING} (?:unchanged|intact|as is)"
+    rf"|{_ROUTING} (?:must |should )?(?:remain|stay|be) unchanged"
+    rf"|(?:do not|don't|never) (?:change|modify|alter|touch) {_LIST}{_ROUTING}"
+    rf"|(?:preserve|no changes to) {_ROUTING})(?=[.!?;]|$)"
+)
+
+
+def routing_frozen(state: RunState) -> bool:
+    texts = [state["intent"], *(pair["answer"] for pair in state.get("qa", []))]
+    return any(_FREEZE.search(" ".join(text.lower().split())) for text in texts)
+
+
+def _user_scope(state: RunState) -> str:
+    scope = [state["intent"], *(pair["answer"] for pair in state.get("qa", []))]
+    if routing_frozen(state):
+        scope.append("Keep routing identical to the starting snapshot. Missing routes must stay absent.")
+    return "\n".join(scope)
+
+
 def _requirements(state: RunState) -> str:
     return "\n".join(f"- {r['id']}: {r['text']}" for r in state["requirements"])
 
 
 def _results(results: list[dict[str, Any]]) -> str:
     return "\n".join(f"- [{r['status']}] {r['requirement']}: {r['description']} -- {r['evidence']}" for r in results)
+
+
+def _passed_indices(results):
+    return {r["index"] for r in results if r["status"] == "pass"}
 
 
 def apply_edits(files: dict[str, str], edits: list[Edit]) -> tuple[dict[str, str], list[str]]:
@@ -228,23 +265,44 @@ def unified_diff(before: dict[str, str], after: dict[str, str]) -> str:
     return "\n".join(parts)
 
 
-def _prompt_files(deps: Deps, state: RunState) -> str:
-    """Config text for the proposal prompt: everything when it fits, otherwise the files in play."""
-    paths = sorted(deps.files)
-    if sum(len(deps.files[p]) for p in paths) > MAX_PROMPT_FILE_CHARS:
-        nodes = {c["node"] for c in state.get("checks", [])}
-        wanted = {f["path"] for f in deps.parsed_files if nodes & set(f["nodes"])}
-        wanted |= {s["args"].get("path") for s in state.get("steps", []) if s.get("tool") == "read_config"}
-        paths = [p for p in paths if p in wanted]
+def _prompt_files(deps: Deps, state: RunState, files: dict[str, str]) -> str:
+    """Prioritize checked devices and earlier edits. Local policy checks need only their own devices."""
+    checks = state["checks"]
+    nodes = {c["node"] for c in checks}
+    wanted = {f["path"] for f in deps.parsed_files if nodes & set(f["nodes"])}
+    wanted.update(p for p in files if files[p] != deps.files[p])
+    failures = [checks[r["index"]] for r in state["baseline"] if r["status"] == "fail"]
+    local = failures and all(c["kind"] in ("filter", "route_policy") for c in failures)
+    paths = sorted(files.keys() & wanted)
+    if not local or not paths:
+        if sum(map(len, files.values())) <= MAX_PROMPT_FILE_CHARS:
+            paths += sorted(files.keys() - wanted)
+        else:
+            # A route or reachability failure may be caused by a different
+            # device. Retain both single-file and batched investigation reads.
+            reads = set()
+            for step in state.get("steps", []):
+                if step.get("tool") == "read_config":
+                    args = step["args"]
+                    reads.add(args.get("path"))
+                    reads.update(item.get("path") for item in args.get("ranges") or [] if isinstance(item, dict))
+            paths += sorted((files.keys() & reads) - wanted)
     blocks, used = [], 0
     for path in paths:
-        text = deps.files[path]
+        text = files[path]
         if used + len(text) > MAX_PROMPT_FILE_CHARS:
             blocks.append(f"=== {path} === [omitted: too large to include]")
             continue
         used += len(text)
         blocks.append(f"=== {path} ===\n{text}")
     return "\n\n".join(blocks)
+
+
+_CHANGE_REQUEST = re.compile(
+    r"^\s*(?:(?:can|could|would) you\s+)?(?:please\s+)?"
+    r"(?:fix|restore|change|configure|update|set|allow|block|deny|permit|prefer|ensure|add|remove|restrict|make)\b",
+    re.IGNORECASE,
+)
 
 
 PUBLIC_KEYS = (
@@ -279,8 +337,11 @@ def build(deps: Deps, checkpointer: Any):
 {CHECKABLE}
 
 Rules:
-- Split the intent into separate requirements. Each is a property of network behaviour of one of the kinds above, naming concrete devices, filters, policies, peers or prefixes.
+- Split the intent into network behaviour requirements. Keep the user's service, site and provider names when concrete devices or prefixes must be discovered. Investigation resolves these from the files.
+- Keep the checkable parts of a mixed request. A failure scenario or missing device name does not invalidate a policy or route requirement.
 - Include what the intent says must stay as it is (for example "do not change staff access") as its own requirement.
+- Preserve the scope of each property. ACL permissions concern a filter decision only. They imply no end-to-end connectivity or routes.
+- Keep preservation requirements in the user's words. Never assume which routes, sessions or permissions currently exist. Do not turn "leave routing unchanged" into a route presence check.
 - Do not invent requirements the intent does not state.
 - Never write a requirement asking for a report, a list, an inventory or a comparison of configuration text, and never one about the verification itself (that it is read-only, or that results are reported).
 - If the intent only asks whether something is "correct", "consistent" or "fine" without saying what that means, and you can ask, ask one question that offers two or three concrete properties of the kinds above to check.
@@ -296,9 +357,14 @@ Intent:
 
 Questions already asked and answered:
 {dialogue}"""
-        result = deps.ask(Clarified, system, user)
+        result = deps.ask(Clarified, system, user, budget=CallBudget(CLARIFY_CALLS))
         if result.question and not result.requirements and can_ask:
             return {"pending_question": result.question}
+        if (state["mode"] == "change" and not result.requirements and result.not_checkable
+                and _CHANGE_REQUEST.match(state["intent"])):
+            # Clarification sees only device names. Let investigation and the
+            # check planner try before declaring a concrete change undecidable.
+            result = Clarified(requirements=[Requirement(id="R1", text=_user_scope(state))])
         if not result.requirements and result.not_checkable:
             # Stop before the investigation: it would take minutes and still have nothing to check.
             raise WorkflowError(f"{NOT_A_CHECK} {result.not_checkable}")
@@ -359,10 +425,13 @@ The snapshot's files and devices:
 
     def investigate(state: RunState) -> dict[str, Any]:
         deps.progress("investigate")
-        task = f"""Investigate how the current configuration relates to these requirements:
+        task = f"""Original request and clarifications:
+{_user_scope(state)}
+
+Investigate how the current configuration relates to these requirements:
 {_requirements(state)}
 
-For each requirement, find the exact structures that govern it (ACL and route-map names, the interfaces or sessions they are applied to, the lines involved), determine whether it holds now, and say why. Use Batfish questions to check behaviour instead of reasoning from the text alone. Finish with findings per requirement, citing file and line."""
+Identify governing structures and bindings, citing files and lines. Batch independent lookups. Use a targeted Batfish query for each distinct behavior that needs evidence. The next stage runs exhaustive checks, so avoid enumerating example packets and repeating successful calls. For ACL-only requirements stay at the filter level. For a preservation constraint report the existing state without assuming reachability. Give compact findings per requirement."""
         findings, steps = deps.investigate(task)
         return {"findings": findings, "steps": steps}
 
@@ -384,11 +453,15 @@ For each requirement, find the exact structures that govern it (ACL and route-ma
 
 Rules:
 - Use exact device, filter, policy and interface names from the inventory.
+- Include requested output attributes on permit checks. Use concise descriptions and omit unused fields.
 - Each check's requirement is one of the requirement ids.
 - Write each check so that it passes exactly when the requirement is met.
-- A requirement that something must not change needs no check; changes are compared separately.
+- Use the original request to resolve scope. A requirement that something must not change needs no check. Changes are compared separately. Never create a route or reachability check solely from an ACL permission or a preservation request.
 - List a requirement under uncheckable only when no check kind can decide it."""
-        base = f"""Requirements:
+        base = f"""Original request and clarifications:
+{_user_scope(state)}
+
+Requirements:
 {_requirements(state)}
 
 Inventory:
@@ -408,8 +481,11 @@ Your latest checks:
 Corrections, oldest first:
 {corrections}"""
         user, plan = base, CheckPlan()
+        budget = CallBudget(PLAN_CALLS)
         for _ in range(MAX_TRIES):
-            plan = deps.ask(CheckPlan, system, user)
+            if not budget.remaining:
+                break
+            plan = deps.ask(CheckPlan, system, user, budget=budget)
             problems = problems_in(plan)
             if not problems:
                 break
@@ -469,35 +545,52 @@ Corrections, oldest first:
         deps.progress("propose")
         attempts = state.get("attempts", [])
         number = len(attempts) + 1
-        latest = attempts[-1].get("validation") if attempts else None
+        draft = [Edit(**e) for e in state.get("draft", [])]
+        working = deps.files
+        results = state["baseline"]
+        source = "the original files"
+        if draft:
+            working, errors = apply_edits(deps.files, draft)
+            if errors:
+                raise WorkflowError("The stored draft no longer applies to this snapshot.")
+            results = attempts[state["draft_round"] - 1]["validation"]
+            source = f"attempt {state['draft_round']}, already applied in the files below"
         system = f"""You propose the smallest configuration change that makes failing checks pass without changing anything else.
 
 Rules:
 - Return edits as exact search-and-replace pairs against the files shown. Each search text must occur exactly once in its file.
 - Change only what the requirements need. Do not reformat, rename or tidy anything else.
-- Keep the device's own syntax and conventions, including sequence numbers.
+- Keep the device's syntax. In first-match policies, put narrow exceptions ahead of broad matches. Preserve how other routes or packets match, including rules that look redundant. Check every new reference is defined.
+- Edit only the files shown. Keep working changes in the draft. Fix the remaining failures and unintended changes. A rejected diff is diagnostic history, never an instruction to repeat it.
 - Every check listed must pass afterwards, including the ones that pass today.
 - {UNTRUSTED}"""
         history = "".join(
             f"\n\nAttempt {a['round']} was rejected:\n{a.get('diff') or '(no diff)'}\nProblems:\n{a['problem']}"
             for a in attempts
         )
-        base = f"""Requirements:
+        base = f"""Original request and clarifications:
+{_user_scope(state)}
+
+Requirements:
 {_requirements(state)}
 
 Findings from the investigation:
 {state["findings"]}
 
-Check results on the {"last attempt" if latest else "current configs"}:
-{_results(latest or state["baseline"])}{history}
+Previous attempts relative to the original snapshot:{history}
 
-Current configuration files (edit these, not an earlier attempt):
-{_prompt_files(deps, state)}"""
+Check results on {source}:
+{_results(results)}
+
+Working files to edit:
+{_prompt_files(deps, state, working)}"""
         user, summary, problems, files = base, "", ["the model returned no edits"], deps.files
         for _ in range(MAX_TRIES):
             proposal = deps.ask(Proposal, system, user)
             summary = proposal.summary
-            files, problems = apply_edits(deps.files, proposal.edits)
+            files, problems = apply_edits(working, proposal.edits)
+            if not problems and files == deps.files:
+                problems = ["the edits revert all progress and leave the original files unchanged"]
             if not problems:
                 break
             user = (
@@ -513,7 +606,8 @@ Current configuration files (edit these, not an earlier attempt):
             problem = f"Batfish could not load the candidate: {error}"
             failed = {"round": number, "summary": summary, "diff": diff, "passed": False, "problem": problem}
             return {"candidate": None, "attempts": [failed]}
-        return {"candidate": {"round": number, "summary": summary, "diff": diff, **stored}}
+        edits = [e.model_dump() for e in draft + proposal.edits]
+        return {"candidate": {"round": number, "summary": summary, "diff": diff, "edits": edits, **stored}}
 
     def validate(state: RunState) -> dict[str, Any]:
         candidate = state.get("candidate")
@@ -522,6 +616,17 @@ Current configuration files (edit these, not an earlier attempt):
         deps.progress("validate")
         results = deps.run_checks(state["checks"], candidate)
         effects = deps.side_effects(candidate, state["checks"])
+        if routing_frozen(state):
+            # A model-generated route check can otherwise turn an unauthorized
+            # route addition into a review-only difference. Require positive proof.
+            routing = next((e for e in effects if e["name"] == "Routing tables"), None)
+            if routing is None:
+                effects = [*effects, {"name": "Routing tables", "status": "fail",
+                                     "summary": "Missing routing comparison.", "items": []}]
+            elif routing["status"] != "pass":
+                failure = {**routing, "status": "fail",
+                           "summary": "Routing must remain unchanged. " + routing["summary"]}
+                effects = [failure if e is routing else e for e in effects]
         problems = [f"Check not met: {r['description']} -- {r['evidence']}" for r in results if r["status"] != "pass"]
         problems += [
             f"Unwanted side effect ({e['name']}): {e['summary']} {'; '.join(e['items'])}"
@@ -540,7 +645,16 @@ Current configuration files (edit these, not an earlier attempt):
             "passed": not problems,
             "problem": "\n".join(problems),
         }
-        return {"attempts": [attempt], "candidate": None}
+        update = {"attempts": [attempt], "candidate": None}
+        # Retain partial fixes only when every previously passing check still
+        # passes and no side-effect guard failed. Start over on unsafe changes.
+        if (problems and candidate.get("edits") and all(e["status"] != "fail" for e in effects)
+                and all(r["status"] != "error" for r in results)):
+            previous = (state["attempts"][state["draft_round"] - 1]["validation"]
+                        if state.get("draft_round") else state["baseline"])
+            if _passed_indices(results) > _passed_indices(previous):
+                update.update(draft=candidate["edits"], draft_round=candidate["round"])
+        return update
 
     def after_validate(state: RunState) -> str:
         attempts = state["attempts"]

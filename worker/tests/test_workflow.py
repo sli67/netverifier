@@ -24,7 +24,7 @@ class Script:
         self.answers = {name: list(queue) for name, queue in answers.items()}
         self.asked = []
 
-    def ask(self, schema, system, user):
+    def ask(self, schema, system, user, *, budget=None):
         self.asked.append((schema.__name__, system + "\n" + user))
         return self.answers[schema.__name__].pop(0)
 
@@ -312,6 +312,80 @@ def test_a_report_request_stops_before_investigating():
     assert workflow.CHECKABLE in script.asked[0][1] and "never one about the verification itself" in script.asked[0][1]
 
 
+def test_unresolved_change_uses_investigation_before_rejecting():
+    script = Script(Clarified=[Clarified(not_checkable="The policy name is missing.")], CheckPlan=[PLAN])
+    graph, cfg, stages, stored = make(script)
+    intent = "Restore the service for the branch in the interface description."
+    graph.invoke({**CHANGE, "intent": intent}, cfg)
+    values = graph.get_state(cfg).values
+    assert values["requirements"] == [{"id": "R1", "text": intent}]
+    assert "investigate" in stages and "plan_checks" in stages
+    assert waiting(graph, cfg)[0] == ("review_checks",)
+    assert not stored
+
+
+def test_report_only_in_change_mode_still_stops():
+    script = Script(Clarified=[Clarified(not_checkable="Just a report.")])
+    graph, cfg, stages, _ = make(script)
+    with pytest.raises(workflow.WorkflowError):
+        graph.invoke({**CHANGE, "intent": "List all routing policies."}, cfg)
+    assert stages == ["clarify"]
+
+
+def test_retry_keeps_partial_progress_and_rechecks_the_whole_change():
+    files = {"a": "bad A", "b": "bad B", "other": "unchanged"}
+    specs = [workflow.Check(**{**CHECK, "node": n}) for n in ("a", "b")]
+    script = Script(
+        Clarified=[REQS], CheckPlan=[CheckPlan(checks=specs)],
+        Proposal=[proposal(Edit(path=n, search=files[n], replace="fixed")) for n in ("a", "b")],
+    )
+    evaluated = []
+
+    def run_checks(specs, candidate):
+        current = candidate["files"] if candidate else files
+        evaluated.append(current)
+        return [{**result("pass" if current[s["node"]] == "fixed" else "fail")[0], "index": i}
+                for i, s in enumerate(specs)]
+
+    deps = workflow.Deps(
+        ask=script.ask, investigate=lambda task: ("", []), files=files,
+        parsed_files=[{**PARSED[0], "path": n, "nodes": [n]} for n in files],
+        inventory={n: INVENTORY["edge"] for n in files},
+        run_checks=run_checks, side_effects=lambda c, specs: CLEAN,
+        make_candidate=lambda n, data, summary, diff: {
+            "id": str(n), "content_hash": str(n), "files": data, "changed": [p for p in files if data[p] != files[p]],
+        },
+    )
+    graph = workflow.build(deps, InMemorySaver())
+    cfg = {"configurable": {"thread_id": "partial"}}
+    graph.invoke(CHANGE, cfg)
+    graph.invoke(Command(resume={"drop": [], "by": "owner"}), cfg)
+    assert evaluated == [files, {**files, "a": "fixed"}, {**files, "a": "fixed", "b": "fixed"}]
+    working = script.prompts("Proposal")[1].split("Working files to edit:")[1]
+    assert "=== a ===\nfixed" in working and "=== b ===\nbad B" in working and "other" not in working
+    state = graph.get_state(cfg)
+    assert state.next == ("approve",)
+    assert state.values["attempts"][-1]["diff"] == workflow.unified_diff(files, evaluated[-1])
+    assert "draft" not in workflow.public(state.values)
+
+
+def test_large_routing_repair_prioritizes_checked_and_investigated_devices(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(workflow, "MAX_PROMPT_FILE_CHARS", 12)
+    files = {"a": "unrelated", "b": "peer", "c": "edge", "d": "core"}
+    deps = SimpleNamespace(files=files, parsed_files=[{**PARSED[0], "path": "c"}])
+    state = {
+        "checks": [{"node": "edge", "kind": "route"}],
+        "baseline": [{"index": 0, "status": "fail"}],
+        "steps": [{"tool": "read_config", "args": {"path": "b"}},
+                  {"tool": "read_config", "args": {"ranges": [{"path": "d"}]}}],
+    }
+    prompt = workflow._prompt_files(deps, state, files)
+    assert "unrelated" not in prompt
+    assert all(name in prompt for name in ("peer", "edge", "core"))
+
+
 def test_with_no_checks_the_findings_are_the_answer():
     script = Script(Clarified=[REQS], CheckPlan=[CheckPlan(uncheckable=[{"requirement": "R1", "reason": "no kind fits"}])])
     graph, cfg, _, _ = make(script)
@@ -357,3 +431,47 @@ def test_audit_of_an_unknown_name_stops_at_once():
     with pytest.raises(workflow.WorkflowError) as error:
         graph.invoke({"mode": "audit", "intent": "Audit NOPE", "target": "NOPE"}, {"configurable": {"thread_id": "x"}})
     assert "Nothing named 'NOPE'" in str(error.value)
+
+
+@pytest.mark.parametrize("effect", ["changed", "unavailable", "missing"])
+def test_user_routing_freeze_overrides_generated_checks(effect):
+    route = workflow.Check(requirement="R1", kind="route", node="edge", prefix="198.51.100.8/32",
+                           description="Invented route requirement", expect="present")
+    plan = CheckPlan(checks=[workflow.Check(**CHECK), route])
+    script = Script(Clarified=[REQS], CheckPlan=[plan], Proposal=[proposal(GOOD_EDIT)] * 3)
+    effects = [] if effect == "missing" else [
+        {"name": "Routing tables", "status": "review", "summary": effect, "items": []}
+    ]
+    graph, cfg, _, _ = make(script, effects=effects)
+    intent = "Fix GUEST. Leave interface settings and routing unchanged."
+    graph.invoke({**CHANGE, "intent": intent}, cfg)
+    graph.invoke(Command(resume={"drop": [], "by": "owner"}), cfg)
+    state = graph.get_state(cfg)
+    assert state.next == ()
+    assert state.values["outcome"] == "not_validated"
+    assert "Routing tables" in state.values["attempts"][0]["problem"]
+    assert intent in script.prompts("CheckPlan")[0] and intent in script.prompts("Proposal")[0]
+
+
+@pytest.mark.parametrize("intent,expected", [
+    ("Block guest traffic. Do not change routing.", True),
+    ("Keep all routes unchanged.", True),
+    ("Leave interface settings and routing unchanged.", True),
+    ("Routing must remain unchanged.", True),
+    ("Leave archive, core and all routing unchanged.", True),
+    ("Do not change staff access or routing.", True),
+    ("Do not change routing policies on the other router.", False),
+    ("Fix routing and leave ACLs unchanged.", False),
+    ("Change the route-map to export customer routes.", False),
+])
+def test_recognize_explicit_routing_freeze(intent, expected):
+    assert workflow.routing_frozen({"intent": intent}) is expected
+
+
+def test_routing_freeze_allows_unchanged_table():
+    effects = [{"name": "Routing tables", "status": "pass", "summary": "Unchanged", "items": []}]
+    script = Script(Clarified=[REQS], CheckPlan=[PLAN], Proposal=[proposal(GOOD_EDIT)])
+    graph, cfg, _, _ = make(script, effects=effects)
+    graph.invoke({**CHANGE, "intent": "Fix GUEST. Keep routing unchanged."}, cfg)
+    graph.invoke(Command(resume={"drop": [], "by": "owner"}), cfg)
+    assert graph.get_state(cfg).next == ("approve",)

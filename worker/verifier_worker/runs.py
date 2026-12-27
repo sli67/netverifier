@@ -31,9 +31,10 @@ RUN_FAILED = "The run stopped because of an internal error. Start it again."
 RUN_ABANDONED = "The worker stopped responding during this run. Start it again."
 # Steps in one run, counting every repair round. Far above what a run needs.
 RECURSION_LIMIT = 60
-# Agent steps for a run's investigation. Lower than in chat: it only gathers
-# what the checks need, and the checks themselves are run by code afterwards.
-INVESTIGATE_STEPS = 40
+# Each tool round takes two graph steps. Reserve the last model call
+# for the answer from gathered evidence, even when every turn used tools.
+INVESTIGATE_CALLS = 8
+INVESTIGATE_STEPS = 2 * (INVESTIGATE_CALLS - 1)
 
 
 class Cancelled(Exception):
