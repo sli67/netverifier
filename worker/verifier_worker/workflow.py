@@ -52,6 +52,8 @@ MAX_ROUNDS = 3
 REPAIR_CALLS = 30
 # Lines of check results shown to the model at once.
 MAX_RESULT_LINES = 40
+# A section up to this long is shown whole when an edit does not match it.
+MAX_SECTION_LINES = 25
 # Times a person may send the checks back to be rewritten.
 MAX_CHECK_REVISIONS = 3
 # Attempts at getting a usable answer from the model within one step.
@@ -321,21 +323,110 @@ def apply_edits(files: dict[str, str], edits: list[Edit]) -> tuple[dict[str, str
     return (files if problems else out), problems
 
 
-def _align(files: dict[str, str], edit: Edit) -> Edit:
-    """Match a search text whose lines differ from the file only in spacing, if exactly one place fits."""
-    text = files.get(edit.path, "")
-    if not edit.search or edit.search in text:
-        return edit
-    wanted = [" ".join(line.split()) for line in edit.search.splitlines() if line.strip()]
-    lines = [(number, " ".join(line.split())) for number, line in enumerate(text.splitlines(keepends=True)) if line.strip()]
-    size = len(wanted)
-    places = [i for i in range(len(lines) - size + 1) if [line for _, line in lines[i : i + size]] == wanted] if wanted else []
-    if len(places) != 1:
-        return edit
-    raw = text.splitlines(keepends=True)
-    found = "".join(raw[lines[places[0]][0] : lines[places[0] + size - 1][0] + 1])
-    replace = edit.replace if not edit.replace or edit.replace.endswith("\n") or not found.endswith("\n") else edit.replace + "\n"
-    return Edit(path=edit.path, search=found, replace=replace)
+def _plain(line: str) -> str:
+    return " ".join(line.split())
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+# Commands that only exist inside a section. Devices ignore indentation, so without any they still belong to the
+# section above. A command missing here ends the section, which can reject an edit but never misplace one.
+_INNER = re.compile(
+    r"(no )?(network|neighbor|redistribute|address-family|exit-address-family|passive-interface|aggregate-address"
+    r"|maximum-paths|match|description|shutdown|encapsulation|switchport|mtu|permit|deny|\d+ (permit|deny)"
+    r"|ip (address|ospf|router|access-group|policy|mtu))(?=\s|$)")
+
+
+def _starts_section(line: str) -> bool:
+    return bool(line.strip()) and not _indent(line) and not line.startswith("!") and not _INNER.match(line)
+
+
+def _section_of(lines: list[str], at: int) -> str:
+    """The outermost line that the line at this index belongs to, or "" at the top level."""
+    if _starts_section(lines[at]):
+        return ""
+    return next((_plain(line) for line in reversed(lines[:at]) if _starts_section(line)), "")
+
+
+def _sections(lines: list[str], header: str) -> list[range]:
+    """Each part of a file that this line opens: the line itself and those after it that belong to it."""
+    inner = _INNER.match(_plain(header)) and not header.strip().startswith("address-family")
+    found = []
+    for start, line in enumerate(lines):
+        if _plain(line) == _plain(header):
+            end = start + 1
+            while end < len(lines) and (not lines[end].strip() or _indent(lines[end]) > _indent(line) or (
+                    not _indent(lines[end]) and not _starts_section(lines[end]) and (lines[end].startswith("!") or not inner))):
+                end += 1
+            found.append(range(start, end))
+    return found
+
+
+def _places(lines: list[str], part: range, search: str) -> list[range]:
+    """Where these whole lines occur in a part of a file. Spacing and blank lines may differ."""
+    wanted = [_plain(line) for line in search.splitlines() if line.strip()]
+    filled = [i for i in part if lines[i].strip()]
+    return [range(filled[i], filled[i + len(wanted) - 1] + 1) for i in range(len(filled) - len(wanted) + 1)
+            if wanted and [_plain(lines[n]) for n in filled[i : i + len(wanted)]] == wanted]
+
+
+def _closest(lines: list[str], part: range, text: str) -> str:
+    """The lines of a part of a file to show when a text is not in it: all of a short one, else the most similar."""
+    filled = [i for i in part if lines[i].strip()]
+    if len(filled) > MAX_SECTION_LINES:
+        near = {match for wanted in text.splitlines() if wanted.strip()
+                for match in difflib.get_close_matches(_plain(wanted), {_plain(lines[i]) for i in filled}, 3, 0.5)}
+        filled = [i for i in filled if _plain(lines[i]) in near][:MAX_SECTION_LINES]
+    return "\n".join(f"  {i + 1}: {lines[i].rstrip()}" for i in filled) or "  (nothing similar)"
+
+
+def edit_sections(files: dict[str, str], edits: list[dict[str, str]]) -> tuple[dict[str, str], list[str]]:
+    """Replace whole lines inside the section each edit names.
+
+    Returns (new files, problems). Nothing is applied if any edit is wrong, and no place is ever guessed.
+    """
+    out = dict(files)
+    problems = []
+    for number, edit in enumerate(edits, start=1):
+        path, section, search, replace = (edit[k] for k in ("path", "section", "search", "replace"))
+        if path not in out:
+            problems.append(f"edit {number}: no file named {path!r}. Files: {', '.join(sorted(files))}")
+            continue
+        lines = out[path].splitlines(keepends=True)
+        whole = range(len(lines))
+        parts = _sections(lines, section) if section.strip() else [whole]
+        if not parts:
+            problems.append(f"edit {number}: {path} has no line {section.strip()!r} that opens a section. Closest lines:\n"
+                            + _closest(lines, whole, section))
+            continue
+        # The same lines can be reached through two nested sections with one name.
+        places = list(dict.fromkeys(place for part in parts for place in _places(lines, part, search)))
+        where = f"in {section.strip()!r} of {path}" if section.strip() else f"in {path}"
+        if not places:
+            problem = f"edit {number}: these lines are not {where}. "
+            elsewhere = {_section_of(lines, p.start) or "the top level" for p in _places(lines, whole, search)}
+            if elsewhere:
+                problem += f"They are in: {', '.join(sorted(elsewhere))}. "
+            problems.append(problem + "What is there:\n" + "\n".join(_closest(lines, part, search) for part in parts))
+            continue
+        if len(places) > 1:
+            spots = "; ".join(f"line {p.start + 1} in {_section_of(lines, p.start) or 'the top level'}" for p in places)
+            problems.append(f"edit {number}: these lines occur {len(places)} times {where}: {spots}. "
+                            "Name the section you mean, or include a neighboring line.")
+            continue
+        place = places[0]
+        if not section.strip() and _indent(lines[place.start]) and (inside := _section_of(lines, place.start)):
+            problems.append(f"edit {number}: these lines are inside {inside!r}. If that is what you mean, give it as the section.")
+            continue
+        if replace and not replace.endswith("\n") and lines[place.stop - 1].endswith("\n"):
+            replace += "\n"
+        lines[place.start : place.stop] = [replace]
+        out[path] = "".join(lines)
+    if not problems and out == files:
+        problems.append("the edits leave every file unchanged")
+    return (files if problems else out), problems
 
 
 def unified_diff(before: dict[str, str], after: dict[str, str]) -> str:
@@ -769,19 +860,33 @@ Working files to edit:
     def repair(state: RunState) -> dict[str, Any]:
         deps.progress("propose")
         attempts: list[dict[str, Any]] = []
-        working = dict(deps.files)
+        # Try number -> its files, its stored candidate and its verdict. 0 is the original.
+        versions: dict[int, tuple[dict[str, str], Any, Any]] = {0: (dict(deps.files), None, None)}
+        current = 0
         passing: dict[str, Any] | None = None
 
-        def try_change(summary: str, edits: list[dict[str, str]], start_over: bool) -> tuple[str, bool]:
-            nonlocal working, passing
-            source = deps.files if start_over else working
-            files, problems = apply_edits(source, [_align(source, Edit(**e)) for e in edits])
+        def try_change(summary: str, edits: list[dict[str, str]], from_try: int | None) -> tuple[str, bool]:
+            nonlocal current, passing
+            if from_try is not None and from_try not in versions:
+                return f"There is no try {from_try} to go back to. Available: {', '.join(map(str, versions))} (0 is the original).", False
+            source = versions[current if from_try is None else from_try][0]
+            files, problems = (source, []) if from_try is not None and not edits else edit_sections(source, edits)
             if problems:
+                if from_try is not None and not edit_sections(versions[current][0], edits)[1]:
+                    problems.append(f"Going back to try {from_try} already takes out everything done after it, so do not undo it again. "
+                                    "To only go back, send no edits.")
                 return "No edits were applied. Correct these and send all of this try's edits again:\n" + "\n".join(problems), False
-            if files == deps.files:
-                working = files
-                deps.look_at(files, None)
-                return "The working copy is now identical to the original files.", False
+            same = next((n for n, (known, _, _) in versions.items() if known == files), None)
+            if same is not None:
+                # Already measured, so the result is known. Lookups move to that version.
+                current = same
+                _, stored, attempt = versions[same]
+                deps.look_at(files, stored)
+                held = len(_passed_indices(attempt["validation"] if attempt else state["baseline"]))
+                name = f"try {same}" if same else "the original files"
+                again = " That was already measured. Look something up or try a different edit." if edits else ""
+                return (f"The working copy is now the same as {name}, where {held} of {len(state['checks'])} requested properties hold.{again}",
+                        bool(attempt and attempt["passed"]))
             number = len(attempts) + 1
             diff = unified_diff(deps.files, files)
             try:
@@ -792,7 +897,8 @@ Working files to edit:
                 return problem + "\nThe working copy keeps its previous content.", False
             attempt = judge(state, {"round": number, "summary": summary, "diff": diff, **stored})
             attempts.append(attempt)
-            working = files
+            versions[number] = (files, stored, attempt)
+            current = number
             deps.look_at(files, stored)
             before, now = _passed_indices(state["baseline"]), _passed_indices(attempt["validation"])
             lines = [f"Try {number}: {len(now)} of {len(state['checks'])} requested properties hold (originally {len(before)})."]
@@ -800,9 +906,15 @@ Working files to edit:
                 lines.append(f"{len(broken)} that held originally do not any more.")
             if rest := _forwarding_results(state["checks"], attempt["validation"]):
                 lines.append(f"Still not as requested:\n{rest}")
-            for e in attempt["side_effects"]:
-                if e["status"] == "fail" or (e["status"] == "review" and e["name"] in ("Parsing", "BGP sessions", "Filters", "Routing policies", "Lost paths")):
-                    lines.append(f"{'Unwanted' if e['status'] == 'fail' else 'Note'} ({e['name']}): {e['summary']}\n  " + "\n  ".join(e["items"]))
+            effect = lambda e: f"{e['name']}: {e['summary']}\n  " + "\n  ".join(e["items"])  # noqa: E731
+            lines += [f"Unwanted. {effect(e)}" for e in attempt["side_effects"] if e["status"] == "fail"]
+            check = [e for e in attempt["side_effects"] if e["status"] == "review"
+                     and e["name"] in ("Parsing", "BGP sessions", "Filters", "Routing policies", "Lost paths")]
+            if check:
+                lines.append(
+                    "Also changed, for you to check. These are not errors: a correct repair can end a session or path that existed "
+                    "only because of the mistake. Do not take back an edit that helped because of them alone. Look up whether the "
+                    "repair explains them:\n" + "\n".join(effect(e) for e in check))
             if attempt["passed"]:
                 passing = attempt
                 lines.append(
@@ -833,7 +945,7 @@ How to work:
 - Work from the symptom to the device where forwarding first goes wrong (show_forwarding, routes, sessions and adjacencies), then read that device's configuration and compare it with its neighbors and with peers in the same role. The listed properties are a sample of what is broken.
 - Prefer evidence that something is inconsistent: two ends of a link or session that disagree, an identifier used twice, a statement every comparable device has and one lacks, a definition that nothing uses any more.
 - When restoring something that is missing, copy the form that comparable devices use.
-- Call try_change as soon as you have a well-supported mistake. Keep what helps and take back what does not. Change nothing else. After each try, the other tools show the files and network with your edits so far, so look again before the next one.
+- Call try_change as soon as you have a well-supported mistake. Keep what helps. To take something back, set from_try to the try you want to return to. Change nothing else. After each try, the other tools show the files and network with your edits so far, so look again before the next one.
 - You have {REPAIR_CALLS} turns in total. Make independent lookups together in one turn, and try a change within the first third.
 - {UNTRUSTED}"""
         summary, steps = deps.repair(task, try_change, deps.show_forwarding, REPAIR_CALLS)

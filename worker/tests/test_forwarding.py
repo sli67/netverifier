@@ -126,8 +126,8 @@ class World:
 
         def repair(task, try_change, show, calls):
             self.asked.append(task)
-            for edits, start_over in self.script:
-                self.seen.append(try_change("why", [dict(path="a.cfg", search=s, replace=r) for s, r in edits], start_over)[0])
+            for edits, from_try in self.script:
+                self.seen.append(try_change("why", [dict(path="a.cfg", section="", search=s, replace=r) for s, r in edits], from_try)[0])
             return "done", []
 
         def no_model(*a, **k):
@@ -152,7 +152,7 @@ class World:
 
 
 def test_edits_build_on_each_other_and_a_pass_waits_for_approval():
-    world = World([([("keep", "kept")], False), ([("bad", "good")], False)])
+    world = World([([("keep", "kept")], None), ([("bad", "good")], None)])
     state = world.run()
     assert state.next == ("approve",)
     assert [a["passed"] for a in state.values["attempts"]] == [False, True]
@@ -161,25 +161,25 @@ def test_edits_build_on_each_other_and_a_pass_waits_for_approval():
 
 
 def test_a_passing_change_outranks_a_later_experiment():
-    state = World([([("bad", "good")], False), ([("keep", "harm")], False)]).run()
+    state = World([([("bad", "good")], None), ([("keep", "harm")], None)]).run()
     assert state.next == ("approve",)
     assert "harm" not in state.values["attempts"][-1]["diff"] and len(state.values["attempts"]) == 2
 
 
 def test_a_change_that_loses_paths_is_never_offered():
-    state = World([([("bad", "good harm")], False)]).run()
+    state = World([([("bad", "good harm")], None)]).run()
     assert state.next == () and state.values["outcome"] == "not_validated"
 
 
 def test_wrong_edits_change_nothing_and_no_try_is_not_a_success():
-    world = World([([("missing", "x")], False)])
+    world = World([([("missing", "x")], None)])
     state = world.run()
     assert "No edits were applied" in world.seen[0]
     assert state.values["outcome"] == "not_validated"
 
 
-def test_start_over_uses_the_original_files():
-    world = World([([("keep", "harm")], False), ([("bad", "good")], True)])
+def test_going_back_to_the_original_files():
+    world = World([([("keep", "harm")], None), ([("bad", "good")], 0)])
     state = world.run()
     assert state.next == ("approve",) and "harm" not in state.values["attempts"][-1]["diff"]
 
@@ -199,13 +199,141 @@ def test_many_failures_are_grouped_by_device(kind):
     assert text.count("\n") == 0 and "Same for 29 more" in text
 
 
-def test_spacing_differences_do_not_waste_a_try():
-    files = {"a.cfg": "interface e0\n\n ip address 1.1.1.1\n!\ninterface e1\n ip address 2.2.2.2\n"}
-    edit = workflow._align(files, workflow.Edit(path="a.cfg", search="  interface e0\nip address  1.1.1.1", replace="interface e0\n ip address 3.3.3.3"))
-    out, problems = workflow.apply_edits(files, [edit])
-    assert not problems and out["a.cfg"].startswith("interface e0\n ip address 3.3.3.3\n!\n")
-    vague = workflow.Edit(path="a.cfg", search="ip  address", replace="x")
-    assert workflow._align(files, vague) == vague
+CONFIG = """interface e0
+
+ ip address 1.1.1.1
+ shutdown
+!
+interface e1
+ ip address 2.2.2.2
+ no shutdown
+ mtu 1500
+interface e2
+ mtu 1500
+router bgp 1
+ neighbor 9.9.9.9 remote-as 2
+ address-family ipv4
+  neighbor 9.9.9.9 activate
+"""
+
+
+def edited(section, search, replace="", files=None):
+    out, problems = workflow.edit_sections(files or {"a.cfg": CONFIG}, [dict(path="a.cfg", section=section, search=search, replace=replace)])
+    return out["a.cfg"], "\n".join(problems)
+
+
+def test_an_edit_lands_only_in_the_section_it_names():
+    out, problems = edited("interface e2", " mtu 1500", " mtu 9000")
+    assert not problems and out == CONFIG.replace("interface e2\n mtu 1500", "interface e2\n mtu 9000")
+    out, problems = edited("interface e0", " mtu 1500", " mtu 9000")
+    assert out == CONFIG and "They are in: interface e1, interface e2" in problems and "3:  ip address 1.1.1.1" in problems
+
+
+def test_an_edit_must_name_its_section():
+    out, problems = edited("", " neighbor 9.9.9.9 remote-as 2")
+    assert out == CONFIG and "inside 'router bgp 1'" in problems
+    out, problems = edited("", " mtu 1500")
+    assert out == CONFIG and "2 times" in problems and "in interface e1" in problems and "in interface e2" in problems
+    assert "no line 'interface e9'" in edited("interface e9", " mtu 1500")[1]
+
+
+def test_part_of_a_line_is_not_a_match():
+    out, problems = edited("interface e1", " shutdown", " no shutdown")
+    assert out == CONFIG and "8:  no shutdown" in problems
+
+
+def test_spacing_differences_and_nested_or_top_level_sections_work():
+    assert not edited("interface  e0", "interface e0\nip address  1.1.1.1", "interface e0\n ip address 3.3.3.3")[1]
+    out, problems = edited("address-family ipv4", "  neighbor 9.9.9.9 activate", "")
+    assert not problems and out.endswith(" address-family ipv4\n")
+    out, problems = edited("", "interface e2\n mtu 1500", "")
+    assert not problems and "e2" not in out
+
+
+def test_sections_work_in_juniper_style_files():
+    text = "interfaces {\n    ge-0/0/0 {\n        disable;\n    }\n    ge-0/0/1 {\n        disable;\n    }\n}\n"
+    out, problems = edited("ge-0/0/1 {", "disable;", files={"a.cfg": text})
+    assert not problems and out == text[: text.rindex("        disable;")] + "    }\n}\n"
+
+
+LOOSE = """interface e0
+ ip address 1.1.1.1
+router ospf 1
+ router-id 9.9.9.9
+!
+
+network 10.0.0.0 0.0.0.1 area 0
+network 10.0.0.2 0.0.0.1 area 0
+!
+router bgp 1
+ address-family ipv4
+  neighbor 9.9.9.9 activate
+
+network 10.0.0.0
+ip prefix-list PL seq 10 permit 10.0.0.0/8
+route-map RM permit 10
+ match ip address prefix-list PL
+"""
+
+
+def test_unindented_commands_belong_to_the_section_above():
+    files = {"a.cfg": LOOSE}
+    out, problems = edited("router ospf 1", " network 10.0.0.2 0.0.0.1 area 0", "network 10.0.0.4 0.0.0.1 area 0", files)
+    assert not problems and out == LOOSE.replace("10.0.0.2 0.0.0.1", "10.0.0.4 0.0.0.1")
+    for section in ("router bgp 1", "address-family ipv4"):
+        assert not edited(section, "network 10.0.0.0", "network 10.0.0.8", files)[1]
+    assert "They are in: router ospf 1." in edited("interface e0", "network 10.0.0.2 0.0.0.1 area 0", files=files)[1]
+
+
+def test_unindented_commands_that_start_something_new_end_a_section():
+    files = {"a.cfg": LOOSE}
+    for section, line in (("router bgp 1", "ip prefix-list PL seq 10 permit 10.0.0.0/8"), ("router ospf 1", "router bgp 1"),
+                          ("interface e0", " router-id 9.9.9.9"), ("router bgp 1", " match ip address prefix-list PL")):
+        out, problems = edited(section, line, "x", files)
+        assert out == LOOSE and problems
+
+
+def test_an_unindented_line_needs_no_section_if_it_is_unique():
+    assert not edited("", "network 10.0.0.2 0.0.0.1 area 0", files={"a.cfg": LOOSE})[1]
+
+
+def test_one_wrong_edit_applies_none():
+    good = dict(path="a.cfg", section="interface e2", search=" mtu 1500", replace=" mtu 9000")
+    files, problems = workflow.edit_sections({"a.cfg": CONFIG}, [good, dict(good, section="interface e0")])
+    assert files["a.cfg"] == CONFIG and len(problems) == 1
+
+
+def test_a_repeated_change_is_not_measured_again():
+    world = World([([("bad", "worse")], None), ([("worse", "bad")], None), ([("bad", "worse")], None), ([("worse", "good")], None)])
+    state = world.run()
+    assert "same as the original files" in world.seen[1] and "same as try 1, where 0 of 3" in world.seen[2]
+    assert [a["round"] for a in state.values["attempts"]] == [1, 2] and state.next == ("approve",)
+    assert [snapshot is None for _, snapshot in world.looked] == [False, True, False, False]
+
+
+def test_going_back_needs_no_edits_and_undoing_twice_is_explained():
+    world = World([([("keep", "kept")], None), ([("bad", "worse")], None), ([], 1), ([("worse", "bad")], None),
+                   ([("bad", "worse")], None), ([("worse", "bad")], 1), ([], 7), ([], None)])
+    world.run()
+    assert "same as try 1" in world.seen[2] and world.looked[2][0] == "bad\nkept\n"
+    assert "No edits were applied" in world.seen[3]
+    assert "same as try 2" in world.seen[4]
+    assert "do not undo it again" in world.seen[5]
+    assert "no try 7" in world.seen[6] and "No edits were applied" in world.seen[7]
+
+
+def test_side_effects_for_review_are_not_reported_as_errors():
+    world = World([([("keep", "kept")], None)])
+    deps = world.deps
+
+    def with_note():
+        d = deps()
+        d.side_effects = lambda c, s: [dict(name="BGP sessions", status="review", summary="lost", items=["a with b"])]
+        return d
+
+    world.deps = with_note
+    world.run()
+    assert "These are not errors" in world.seen[0] and "a with b" in world.seen[0] and "Unwanted" not in world.seen[0]
 
 
 class Scripted:
@@ -240,7 +368,7 @@ def converse(monkeypatch, replies, passes=(), calls=8):
     return model, out
 
 
-TRY = [("try_change", {"summary": "s", "edits": [{"path": "a.cfg", "search": "x", "replace": "y"}]})]
+TRY = [("try_change", {"summary": "s", "edits": [{"path": "a.cfg", "section": "", "search": "x", "replace": "y"}]})]
 LOOK = [("show_forwarding", {"prefix": NET})]
 
 
@@ -266,7 +394,7 @@ def test_a_repair_ends_soon_after_passing(monkeypatch):
 
 
 def test_lookups_follow_the_working_copy():
-    world = World([([("keep", "kept")], False), ([("missing", "x")], False), ([("kept", "keep")], False)])
+    world = World([([("keep", "kept")], None), ([("missing", "x")], None), ([("kept", "keep")], None)])
     world.run()
     (first, snapshot), back = world.looked  # the rejected edit in between moved nothing
     assert "kept" in first and snapshot and back == ("bad\nkeep\n", None)
@@ -321,7 +449,7 @@ def test_the_best_partial_repair_is_kept():
 
 
 def test_a_partial_repair_is_shown_but_never_offered():
-    state = World([([("bad", "good harm")], False), ([("harm", "harm more")], False)]).run()
+    state = World([([("bad", "good harm")], None), ([("harm", "harm more")], None)]).run()
     last = state.values["attempts"][-1]
     assert state.next == () and state.values["outcome"] == "not_validated"
     assert last["round"] == 1 and last["partial"] and "incomplete: it meets 3 of 3" in state.values["headline"]
