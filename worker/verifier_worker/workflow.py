@@ -9,6 +9,11 @@
     report                      code states the outcome
     approve                     a person accepts or rejects the exact candidate
 
+When a failing check is about forwarding, the request names a symptom that any
+device could cause. Then repair replaces propose and validate: one conversation
+reads, edits and sees the same code verdicts after each try. A request that lists
+its forwarding properties formally skips the model's reading of it altogether.
+
 A verify run stops after baseline. An audit run starts at infer instead of
 clarify: the requirements are what a named structure appears meant to do,
 confirmed by a person at review_checks before the report.
@@ -34,6 +39,7 @@ from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
 from . import checks as checks_module
+from . import forwarding
 from .checks import CHECK_GUIDE, Check
 from .structured import CallBudget
 
@@ -42,6 +48,10 @@ CLARIFY_CALLS = 1
 PLAN_CALLS = 3
 MAX_QUESTIONS = 3
 MAX_ROUNDS = 3
+# Model turns in one repair conversation.
+REPAIR_CALLS = 18
+# Lines of check results shown to the model at once.
+MAX_RESULT_LINES = 40
 # Times a person may send the checks back to be rewritten.
 MAX_CHECK_REVISIONS = 3
 # Attempts at getting a usable answer from the model within one step.
@@ -59,7 +69,8 @@ CHECKABLE = (
     "route-map or routing policy permits or denies the routes in a prefix range (optionally only routes that "
     "carry, or do not carry, a community), including the resulting local preference, MED, communities and AS path; "
     "whether a device has a route to a prefix; whether a BGP session is "
-    "established; whether traffic from a device is delivered."
+    "established; whether traffic from a device is delivered; whether a device's forwarding paths to a prefix exist, "
+    "pass through a named device, or are shared over a number of next hops."
 )
 NOT_A_CHECK = "This reads as a question for the chat rather than something Batfish can check."
 
@@ -174,6 +185,10 @@ class Deps:
     side_effects: Callable[[dict[str, Any], list[dict[str, Any]]], list[dict[str, Any]]]
     # make_candidate(round, files, summary, diff) stores and parses a candidate.
     make_candidate: Callable[[int, dict[str, str], str, str], dict[str, Any]]
+    # repair(task, try_change, show_forwarding, max_calls) runs the repair conversation. None: use propose instead.
+    repair: Callable[..., tuple[str, list[dict[str, Any]]]] | None = None
+    # show_forwarding(prefix): what every device does with a prefix now.
+    show_forwarding: Callable[[str], str] = lambda prefix: "Not available."
     # progress(stage) records which step has started.
     progress: Callable[[str], None] = lambda stage: None
     # describe(name): a named structure on every device, with its references (audit runs).
@@ -227,6 +242,44 @@ def _results(results: list[dict[str, Any]]) -> str:
     return "\n".join(f"- [{r['status']}] {r['requirement']}: {r['description']} -- {r['evidence']}" for r in results)
 
 
+def _forwarding_results(checks: list[dict[str, Any]], results: list[dict[str, Any]]) -> str:
+    """Results that do not hold, with properties of the same kind and device on one line."""
+    groups: dict[tuple, list[dict[str, Any]]] = {}
+    for r in results:
+        if r["status"] == "pass":
+            continue
+        c = checks[r["index"]]
+        key = (c["node"], c.get("property"), c["expect"], c.get("waypoint"), c.get("next_hops")) if c["kind"] == "forwarding" else (r["index"],)
+        groups.setdefault(key, []).append(r)
+    # One line per device and property first, so a cut-off list still shows every symptom's shape.
+    lines = []
+    for group in groups.values():
+        first = group[0]
+        others = [checks[r["index"]]["prefix"] for r in group[1:]]
+        line = f"- [{first['status']}] {first['description']} -- now: {first['evidence']}"
+        if others:
+            line += f" Same for {len(others)} more: {', '.join(others[:12])}{' ...' if len(others) > 12 else ''}"
+        lines.append(line)
+    more = len(lines) - MAX_RESULT_LINES
+    return "\n".join(lines[:MAX_RESULT_LINES]) + (f"\n[{more} more lines like these]" if more > 0 else "")
+
+
+def _listed_checks(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Checks for forwarding properties the request lists formally."""
+    out = []
+    for r in rows:
+        want = {
+            "reachability": "has a path to", "isolation": "forwards towards but is isolated from",
+            "waypointing": f"passes {r['waypoint']} on every path to", "load_balancing": f"uses exactly {r['count']} next hops to",
+        }[r["property"]]  # fmt: skip
+        out.append(Check(
+            requirement="R1", kind="forwarding", node=r["node"], prefix=r["prefix"], property=r["property"], expect=r["expect"],
+            waypoint=r["waypoint"], next_hops=r["count"],
+            description=f"{r['property']} {r['expect']}: {'' if r['expect'] == 'present' else 'it must not be that '}{r['node']} {want} {r['prefix']}",
+        ).model_dump())  # fmt: skip
+    return out
+
+
 def _passed_indices(results):
     return {r["index"] for r in results if r["status"] == "pass"}
 
@@ -251,6 +304,23 @@ def apply_edits(files: dict[str, str], edits: list[Edit]) -> tuple[dict[str, str
     if not problems and out == files:
         problems.append("the edits leave every file unchanged")
     return (files if problems else out), problems
+
+
+def _align(files: dict[str, str], edit: Edit) -> Edit:
+    """Match a search text whose lines differ from the file only in spacing, if exactly one place fits."""
+    text = files.get(edit.path, "")
+    if not edit.search or edit.search in text:
+        return edit
+    wanted = [" ".join(line.split()) for line in edit.search.splitlines() if line.strip()]
+    lines = [(number, " ".join(line.split())) for number, line in enumerate(text.splitlines(keepends=True)) if line.strip()]
+    size = len(wanted)
+    places = [i for i in range(len(lines) - size + 1) if [line for _, line in lines[i : i + size]] == wanted] if wanted else []
+    if len(places) != 1:
+        return edit
+    raw = text.splitlines(keepends=True)
+    found = "".join(raw[lines[places[0]][0] : lines[places[0] + size - 1][0] + 1])
+    replace = edit.replace if not edit.replace or edit.replace.endswith("\n") or not found.endswith("\n") else edit.replace + "\n"
+    return Edit(path=edit.path, search=found, replace=replace)
 
 
 def unified_diff(before: dict[str, str], after: dict[str, str]) -> str:
@@ -323,6 +393,23 @@ def public(values: dict[str, Any]) -> dict[str, Any]:
 def build(deps: Deps, checkpointer: Any):
     def clarify(state: RunState) -> dict[str, Any]:
         deps.progress("clarify")
+        listed = _listed_checks(forwarding.parse_table(state["intent"])) if state["mode"] == "change" and deps.repair else []
+        if listed:
+            good, bad = [], []
+            for c in listed:
+                (bad if checks_module.spec_errors(Check(**c), deps.inventory) else good).append(c)
+            if good:
+                return {
+                    "requirements": [
+                        {"id": "R1", "text": f"The {len(listed)} forwarding properties listed in the request hold as desired."},
+                        {"id": "R2", "text": "Other working paths are kept. Any that are lost are listed for review."},
+                    ],
+                    "assumptions": ["The checks are the listed properties exactly. Any other wording in the request guides "
+                                    "the repair but is not checked, except that lost paths are reported."],
+                    "checks": good,
+                    "uncheckable": [{"requirement": "R1", "reason": f"Names something not in the snapshot: {c['description']}"} for c in bad],
+                    "pending_question": None,
+                }
         asked = state.get("qa", [])
         dialogue = "\n".join(f"Q: {e['question']}\nA: {e['answer']}" for e in asked) or "(none)"
         can_ask = len(asked) < MAX_QUESTIONS
@@ -538,7 +625,9 @@ Corrections, oldest first:
             return "plan_checks"  # sent back with a correction
         if state["mode"] == "audit":
             return "report"
-        failing = any(r["status"] == "fail" for r in state["baseline"])
+        failing = [state["checks"][r["index"]]["kind"] for r in state["baseline"] if r["status"] == "fail"]
+        if deps.repair and "forwarding" in failing:
+            return "repair"
         return "propose" if failing else "report"
 
     def propose(state: RunState) -> dict[str, Any]:
@@ -614,6 +703,21 @@ Working files to edit:
         if candidate is None:
             return {}  # propose already recorded why this round produced nothing to validate
         deps.progress("validate")
+        attempt = judge(state, candidate)
+        results, effects, problems = attempt["validation"], attempt["side_effects"], attempt["problem"]
+        update = {"attempts": [attempt], "candidate": None}
+        # Retain partial fixes only when every previously passing check still
+        # passes and no side-effect guard failed. Start over on unsafe changes.
+        if (problems and candidate.get("edits") and all(e["status"] != "fail" for e in effects)
+                and all(r["status"] != "error" for r in results)):
+            previous = (state["attempts"][state["draft_round"] - 1]["validation"]
+                        if state.get("draft_round") else state["baseline"])
+            if _passed_indices(results) > _passed_indices(previous):
+                update.update(draft=candidate["edits"], draft_round=candidate["round"])
+        return update
+
+    def judge(state: RunState, candidate: dict[str, Any]) -> dict[str, Any]:
+        """Code's verdict on one candidate, as an attempt record."""
         results = deps.run_checks(state["checks"], candidate)
         effects = deps.side_effects(candidate, state["checks"])
         if routing_frozen(state):
@@ -645,16 +749,84 @@ Working files to edit:
             "passed": not problems,
             "problem": "\n".join(problems),
         }
-        update = {"attempts": [attempt], "candidate": None}
-        # Retain partial fixes only when every previously passing check still
-        # passes and no side-effect guard failed. Start over on unsafe changes.
-        if (problems and candidate.get("edits") and all(e["status"] != "fail" for e in effects)
-                and all(r["status"] != "error" for r in results)):
-            previous = (state["attempts"][state["draft_round"] - 1]["validation"]
-                        if state.get("draft_round") else state["baseline"])
-            if _passed_indices(results) > _passed_indices(previous):
-                update.update(draft=candidate["edits"], draft_round=candidate["round"])
-        return update
+        return attempt
+
+    def repair(state: RunState) -> dict[str, Any]:
+        deps.progress("propose")
+        attempts: list[dict[str, Any]] = []
+        working = dict(deps.files)
+        passing: dict[str, Any] | None = None
+
+        def try_change(summary: str, edits: list[dict[str, str]], start_over: bool) -> tuple[str, bool]:
+            nonlocal working, passing
+            source = deps.files if start_over else working
+            files, problems = apply_edits(source, [_align(source, Edit(**e)) for e in edits])
+            if problems:
+                return "No edits were applied. Correct these and send all of this try's edits again:\n" + "\n".join(problems), False
+            if files == deps.files:
+                working = files
+                return "The working copy is now identical to the original files.", False
+            number = len(attempts) + 1
+            diff = unified_diff(deps.files, files)
+            try:
+                stored = deps.make_candidate(number, files, summary, diff)
+            except Exception as error:  # noqa: BLE001 - an unusable candidate is a failed attempt, not a failed run
+                problem = f"Batfish could not load the candidate: {error}"[:600]
+                attempts.append({"round": number, "summary": summary, "diff": diff, "passed": False, "problem": problem})
+                return problem + "\nThe working copy keeps its previous content.", False
+            attempt = judge(state, {"round": number, "summary": summary, "diff": diff, **stored})
+            attempts.append(attempt)
+            working = files
+            before, now = _passed_indices(state["baseline"]), _passed_indices(attempt["validation"])
+            lines = [f"Try {number}: {len(now)} of {len(state['checks'])} requested properties hold (originally {len(before)})."]
+            if broken := before - now:
+                lines.append(f"{len(broken)} that held originally do not any more.")
+            if rest := _forwarding_results(state["checks"], attempt["validation"]):
+                lines.append(f"Still not as requested:\n{rest}")
+            for e in attempt["side_effects"]:
+                if e["status"] == "fail" or (e["status"] == "review" and e["name"] in ("Parsing", "BGP sessions", "Filters", "Routing policies", "Lost paths")):
+                    lines.append(f"{'Unwanted' if e['status'] == 'fail' else 'Note'} ({e['name']}): {e['summary']}\n  " + "\n  ".join(e["items"]))
+            if attempt["passed"]:
+                passing = attempt
+                lines.append(
+                    "This change passes. Finish with a short summary, unless your evidence shows another definite fault "
+                    "that these properties do not exercise, or an edit here that the repair does not need. Then try once more, right away."
+                )
+            else:
+                lines.append("This change is NOT accepted yet.")
+            lines.append("Edits so far, relative to the original files:\n" + diff)
+            return "\n".join(lines), attempt["passed"]
+
+        task = f"""Repair the configuration so that this request is met:
+{_user_scope(state)}
+
+Code checked the requested properties on the current configs. These do not hold:
+{_forwarding_results(state["checks"], state["baseline"])}
+
+What the properties mean here. They describe the forwarding graph for exactly that prefix, over all devices:
+- reachability: some path from the device ends at a device that accepts the prefix as its own.
+- isolation: the device forwards towards the prefix or is on someone's path to it, but no path is accepted. A subnet on a link between devices is delivered to the link and accepted by no device, so a device is isolated from such a subnet exactly when it has a route towards it. A device with no route at all is neither reachable nor isolated.
+- waypointing: the device reaches the prefix and every path passes the waypoint.
+- load_balancing: the device reaches the prefix over exactly that many next-hop devices.
+So "isolation present" usually asks for a missing route to come back, and "isolation absent" for a route that should not exist to go away. Never block traffic to satisfy it.
+
+How to work:
+- When the request is to fix or restore something, the network worked before one or more configuration mistakes were made. Find each mistake and undo it. Do not build workarounds such as static routes, new filters or new redistribution.
+- Several unrelated mistakes may be present, on different devices. Group the symptoms, and explain every group.
+- Work from the symptom to the device where forwarding first goes wrong (show_forwarding, routes, sessions and adjacencies), then read that device's configuration and compare it with its neighbors and with peers in the same role. The listed properties are a sample of what is broken.
+- Prefer evidence that something is inconsistent: two ends of a link or session that disagree, an identifier used twice, a statement every comparable device has and one lacks, a definition that nothing uses any more.
+- When restoring something that is missing, copy the form that comparable devices use.
+- Call try_change as soon as you have a well-supported mistake. Keep what helps and take back what does not. Change nothing else. The other tools always show the original files and network, not your working copy.
+- You have {REPAIR_CALLS} turns in total. Make independent lookups together in one turn, and try a change by about the middle.
+- {UNTRUSTED}"""
+        summary, steps = deps.repair(task, try_change, deps.show_forwarding, REPAIR_CALLS)
+        if not attempts:
+            attempts.append({"round": 1, "summary": summary, "passed": False, "problem": "The repair ended without a change to check."})
+        # Only the last attempt can go to approval. A passing one outranks later experiments.
+        if passing is not None and not attempts[-1]["passed"]:
+            attempts.remove(passing)
+            attempts.append(passing)
+        return {"attempts": attempts, "candidate": None, "findings": summary, "steps": steps}
 
     def after_validate(state: RunState) -> str:
         attempts = state["attempts"]
@@ -724,21 +896,24 @@ Working files to edit:
     graph = StateGraph(RunState)
     for name, step in (
         ("clarify", clarify), ("infer", infer), ("ask_user", ask_user), ("investigate", investigate), ("plan_checks", plan_checks),
-        ("baseline", baseline), ("review_checks", review_checks), ("propose", propose), ("validate", validate), ("report", report), ("approve", approve),
+        ("baseline", baseline), ("review_checks", review_checks), ("propose", propose), ("validate", validate), ("repair", repair), ("report", report), ("approve", approve),
     ):  # fmt: skip
         graph.add_node(name, step)
     graph.add_conditional_edges(START, lambda s: "infer" if s.get("mode") == "audit" else "clarify", ["infer", "clarify"])
     # An audit's requirements come from the structure itself, so it needs no separate investigation.
     graph.add_edge("infer", "plan_checks")
     graph.add_conditional_edges(
-        "clarify", lambda s: "ask_user" if s.get("pending_question") else "investigate", ["ask_user", "investigate"]
+        "clarify",
+        lambda s: "ask_user" if s.get("pending_question") else "baseline" if s.get("checks") else "investigate",
+        ["ask_user", "baseline", "investigate"],
     )
     graph.add_edge("ask_user", "clarify")
     graph.add_edge("investigate", "plan_checks")
     graph.add_edge("plan_checks", "baseline")
     graph.add_conditional_edges("baseline", after_baseline, ["review_checks", "report"])
-    graph.add_conditional_edges("review_checks", after_review, ["plan_checks", "propose", "report"])
+    graph.add_conditional_edges("review_checks", after_review, ["plan_checks", "propose", "repair", "report"])
     graph.add_edge("propose", "validate")
+    graph.add_edge("repair", "report")
     graph.add_conditional_edges("validate", after_validate, ["propose", "report"])
     graph.add_conditional_edges("report", after_report, ["approve", END])
     graph.add_edge("approve", END)

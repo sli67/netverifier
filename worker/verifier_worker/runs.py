@@ -8,6 +8,7 @@ each step starts and finishes.
 import hashlib
 import logging
 import tempfile
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ from langgraph.types import Command
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from . import agent, batfish, checks, docs, handlers, jobs, storage, workflow
+from . import agent, batfish, checks, docs, forwarding, handlers, jobs, storage, workflow
 from .structured import StructuredError, make_ask
 from .config import Config
 from .jobs import Job
@@ -154,6 +155,14 @@ def run(config: Config, conn: psycopg.Connection, s3, job: Job, model: BaseChatM
             except agent.AgentGaveUp:
                 return "The investigation used all its steps without reaching findings.", []
 
+        def repair(task: str, try_change: Any, show_forwarding: Any, max_calls: int) -> tuple[str, list[dict[str, Any]]]:
+            return agent.repair(model, ctx, task, try_change, show_forwarding, max_calls,
+                                lambda update: jobs.set_progress(side, job, update))
+
+        @cache
+        def paths() -> forwarding.Forwarding:
+            return forwarding.Forwarding(bf, base)
+
         def make_candidate(number: int, new_files: dict[str, str], summary: str, diff: str) -> dict[str, Any]:
             entries = []
             for path in sorted(new_files):
@@ -197,6 +206,8 @@ def run(config: Config, conn: psycopg.Connection, s3, job: Job, model: BaseChatM
                 bf, base, candidate["snapshot"], base_report, candidate["report"], specs, candidate["changed"]
             ),
             make_candidate=make_candidate,
+            repair=repair,
+            show_forwarding=lambda prefix: paths().table(prefix),
             progress=publish,
             describe=lambda name: agent.describe_structure(ctx, name),
             code_findings=lambda name: checks.unreachable_filter_lines(bf, base, name),
