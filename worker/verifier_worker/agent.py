@@ -14,7 +14,9 @@ from langchain_core.tools import tool
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+
+from . import specifiers
 
 # Each model turn and each round of tool calls is one step.
 MAX_STEPS = 80
@@ -27,6 +29,8 @@ MAX_CONTEXT_LINES = 10
 # show_structure shows whole definitions on every device, so it may return more.
 MAX_STRUCTURE_OUTPUT_CHARS = 14000
 MAX_REFERENCES = 40
+# Turns a repair may still use after a change has passed.
+MAX_TURNS_AFTER_PASS = 2
 
 
 class ReadRange(BaseModel):
@@ -52,6 +56,12 @@ ALLOWED_QUESTIONS = frozenset(
         "layer3Edges",
         "namedStructures",
         "nodeProperties",
+        "ospfAreaConfiguration",
+        "ospfEdges",
+        "ospfInterfaceConfiguration",
+        "ospfProcessConfiguration",
+        "ospfSessionCompatibility",
+        "isisEdges",
         "parseWarning",
         "reachability",
         "referencedStructures",
@@ -167,12 +177,24 @@ class Context:
     dataplane_error: str | None = None
     # Devices, links and BGP neighbors, computed by code (network.render). Empty if unavailable.
     overview: str = ""
+    # The Batfish model that lookups ask about. None: the session's own, the current configs.
+    snapshot: str | None = None
+
+    def look_at(self, files: dict[str, str], candidate: dict[str, Any] | None, original: "Context") -> None:
+        """Point later lookups at a repair's working copy, or back at the original when candidate is None."""
+        self.files = files
+        self.snapshot = candidate["snapshot"] if candidate else original.snapshot
+        self.parsed_files = candidate["report"]["files"] if candidate else original.parsed_files
 
 
 def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + "\n[output truncated]"
+
+
+def _where(ctx: "Context") -> dict[str, str]:
+    return {"snapshot": ctx.snapshot} if ctx.snapshot else {}
 
 
 def describe_structure(ctx: "Context", name: str, kind: str | None = None) -> str:
@@ -186,8 +208,8 @@ def describe_structure(ctx: "Context", name: str, kind: str | None = None) -> st
         kwargs: dict[str, Any] = {"names": name}
         if kind:
             kwargs["types"] = kind
-        defined = ctx.batfish.q.definedStructures(**kwargs).answer().frame()
-        referenced = ctx.batfish.q.referencedStructures(**kwargs).answer().frame()
+        defined = ctx.batfish.q.definedStructures(**kwargs).answer(**_where(ctx)).frame()
+        referenced = ctx.batfish.q.referencedStructures(**kwargs).answer(**_where(ctx)).frame()
     except Exception as error:  # noqa: BLE001 - returned to the model so it can fall back to search_configs
         return f"Error asking Batfish about {name!r}: {type(error).__name__}: {error}"[:500]
     if defined.empty and referenced.empty:
@@ -303,8 +325,9 @@ def build_tools(ctx: Context) -> list:
             return f"Error: {question!r} is not available. Available: {', '.join(sorted(ALLOWED_QUESTIONS))}"
         params = question_parameters(ctx.batfish, question)
         try:
-            arguments = _coerce(params, parameters or {})
-            frame = getattr(ctx.batfish.q, question)(**arguments).answer().frame()
+            devices = {n for f in ctx.parsed_files for n in f.get("nodes", [])}
+            arguments = _coerce(params, specifiers.arguments(parameters or {}, devices))
+            frame = getattr(ctx.batfish.q, question)(**arguments).answer(**_where(ctx)).frame()
         except Exception as error:  # noqa: BLE001 - returned to the model so it can fix the call
             message = f"Error running {question}: {type(error).__name__}: {error}"
             if params:
@@ -405,6 +428,21 @@ How to work:
 - Be concise. Lead with the answer."""
 
 
+def reuse_lookup(request, execute):
+    """Reuse successful read-only calls already visible in this graph's transcript."""
+    call = request.tool_call
+    matches = set()
+    for msg in request.state["messages"]:
+        if isinstance(msg, AIMessage):
+            matches.update(c["id"] for c in msg.tool_calls
+                           if c["name"] == call["name"] and c["args"] == call["args"])
+        elif (isinstance(msg, ToolMessage) and msg.tool_call_id in matches
+              and msg.status == "success" and not _text(msg.content).startswith("Error")):
+            return ToolMessage(f"Same result as earlier call {msg.tool_call_id}. Use that evidence.",
+                               name=call["name"], tool_call_id=call["id"])
+    return execute(request)
+
+
 def build_graph(model: BaseChatModel, ctx: Context):
     """The agent loop: the model decides, tools run, and it repeats until the model answers."""
     tools = build_tools(ctx)
@@ -416,7 +454,7 @@ def build_graph(model: BaseChatModel, ctx: Context):
 
     graph = StateGraph(MessagesState)
     graph.add_node("agent", call_model)
-    graph.add_node("tools", ToolNode(tools))
+    graph.add_node("tools", ToolNode(tools, wrap_tool_call=reuse_lookup))
     graph.add_edge(START, "agent")
     graph.add_conditional_edges("agent", tools_condition)
     graph.add_edge("tools", "agent")
@@ -530,3 +568,98 @@ def reply(
     if not answer:
         raise AgentGaveUp()
     return answer, steps
+
+
+class ChangeEdit(BaseModel):
+    path: str = Field(description="one of the snapshot's file paths")
+    section: str = Field(description="the line that opens the section being changed, such as 'interface Ethernet1' or "
+                                     "'router bgp 65001'; empty only when the lines themselves start at the top level")
+    search: str = Field(description="whole lines copied from that section of the working file, without line numbers; must occur once in it")
+    replace: str = Field(description="the lines that replace them; empty to delete. To add lines, repeat the searched ones with the new ones")
+
+
+def repair(
+    model: BaseChatModel,
+    ctx: Context,
+    task: str,
+    try_change: Callable[[str, list[dict[str, str]], int | None, str], tuple[str, bool]],
+    show_forwarding: Callable[[str], str],
+    max_calls: int,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """One conversation that investigates, tries edits, and sees what code measured about each.
+
+    try_change(summary, edits, from_try, lost_paths_reason) judges a candidate and returns the
+    verdict as text and whether it passed. It records its own attempts, so what
+    the model says at the end decides nothing. Returns (closing summary, steps).
+    """
+
+    @tool("try_change")
+    def change(summary: str, edits: list[ChangeEdit], from_try: int | None = None, lost_paths_reason: str = "") -> str:
+        """Replace lines in a working copy of the configs and have Batfish judge the result.
+
+        Edits add to those of the latest try. To take edits back, set from_try to the number of
+        an earlier try, or 0 for the original files: everything done after it is gone, and these
+        edits apply on top. Send your next edits in that same call: going back alone uses a turn. summary
+        says in one or two sentences what is wrong and what these edits do. lost_paths_reason is only
+        for when a verdict asks for it. Nothing is deployed.
+        """
+        nonlocal tried, passed
+        tried = True
+        verdict, ok = try_change(summary, [e.model_dump() for e in edits], from_try, lost_paths_reason)
+        passed = passed or ok
+        seen.clear()  # the working copy may have changed, so the same lookup can answer differently
+        return _truncate(verdict, MAX_STRUCTURE_OUTPUT_CHARS)
+
+    @tool("show_forwarding")
+    def forwarding(prefix: str) -> str:
+        """What every device does with one exact prefix in the working copy: next-hop devices and where paths end."""
+        return _truncate(show_forwarding(prefix))
+
+    tried = passed = False
+    tools = {t.name: t for t in [*build_tools(ctx), change, forwarding]}
+    bound = model.bind_tools(list(tools.values()))
+    messages: list[AnyMessage] = [SystemMessage(system_prompt(ctx)), HumanMessage(task)]
+    steps: list[dict[str, Any]] = []
+    seen: dict[str, str] = {}
+    since_pass = 0
+    for turn in range(1, max_calls + 1):
+        left = max_calls - turn
+        reply = bound.invoke(messages)
+        if reply.invalid_tool_calls or reply.response_metadata.get("finish_reason") == "length":
+            # A cut-off turn cannot be replayed. Say so and carry on from the last complete one.
+            messages.append(HumanMessage("Your last reply was cut off before it was complete. Think briefly and make the next call."))
+            continue
+        messages.append(reply)
+        if not reply.tool_calls:
+            if passed or not left:
+                return _text(reply.content), steps
+            messages.append(HumanMessage(
+                "No change has passed yet, so the request is not met. Call try_change with the best-supported "
+                f"correction, using what the last verdict showed if there was one. {left} turns left."))
+            continue
+        for call in reply.tool_calls:
+            key = repr((call["name"], call["args"]))
+            if call["name"] not in tools:
+                output = f"Error: no tool named {call['name']!r}."
+            elif key in seen and call["name"] != "try_change":
+                output = f"Same result as earlier call {seen[key]}. Use that evidence."
+            else:
+                try:
+                    output = str(tools[call["name"]].invoke(call["args"]))
+                    seen[key] = call["id"]
+                except ValidationError as error:
+                    output = f"Error: the arguments were not valid: {error}"[:1000]
+            messages.append(ToolMessage(output, tool_call_id=call["id"]))
+            steps.append({"tool": call["name"], "args": call["args"], "summary": output[:400], "round": turn})
+        if progress:
+            progress({"step": len(steps), "doing": ", ".join(step_label(c) for c in reply.tool_calls[:3])})
+        if passed:
+            since_pass += 1
+            if since_pass > MAX_TURNS_AFTER_PASS:
+                break
+        elif left and (left <= 2 or (not tried and turn >= max_calls // 3)):
+            messages.append(HumanMessage(
+                f"{left} turns left and no change has passed. Call try_change now with the correction your evidence "
+                "supports best. Its verdict tells you more than another lookup."))
+    return "", steps

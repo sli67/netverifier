@@ -8,13 +8,18 @@ to find what a candidate changed beyond what was asked.
 """
 
 import re
+from functools import cache
+from ipaddress import ip_network
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from . import spaces
+from . import spaces, specifiers
+from .forwarding import PROPERTIES, Forwarding
 
 MAX_ITEMS = 8
+# A repair may cost this share of all working paths before it counts as damage outright.
+MAX_LOST_SHARE = 0.05
 
 Expect = Literal["permit", "deny", "present", "absent", "established", "success", "failure"]
 
@@ -24,6 +29,7 @@ EXPECTATIONS: dict[str, tuple[str, ...]] = {
     "route": ("present", "absent"),
     "bgp_session": ("established",),
     "reachability": ("success", "failure"),
+    "forwarding": ("present", "absent"),
 }
 
 
@@ -42,7 +48,7 @@ class Check(BaseModel):
     """One property of the network that Batfish can decide."""
 
     requirement: str = Field(description="id of the requirement this check supports")
-    kind: Literal["filter", "route_policy", "route", "bgp_session", "reachability"]
+    kind: Literal["filter", "route_policy", "route", "bgp_session", "reachability", "forwarding"]
     description: str = Field(description="one sentence saying what must be true")
     node: str = Field(description="exact device name")
     expect: Expect
@@ -53,8 +59,13 @@ class Check(BaseModel):
     protocol: str | None = Field(None, description="tcp, udp or icmp; omit for any IP protocol")
     dst_ports: str | None = Field(None, description="destination ports, e.g. 443 or 1-1023")
     prefix: str | None = Field(
-        None, description="route_policy: prefix space such as 10.0.0.0/8:8-32. route: the exact network"
+        None, description="route_policy: prefix space such as 10.0.0.0/8:8-32. route, forwarding: the exact network"
     )
+    property: Literal["reachability", "isolation", "waypointing", "load_balancing"] | None = Field(
+        None, description="forwarding kind: which property of the forwarding graph for prefix"
+    )
+    waypoint: str | None = Field(None, description="forwarding waypointing: exact name of the device all paths pass")
+    next_hops: int | None = Field(None, description="forwarding load_balancing: the exact number of next-hop devices")
     communities: str | None = Field(
         None,
         description="route_policy: only routes carrying this community, e.g. 65001:100, or with a leading ! "
@@ -90,6 +101,7 @@ CHECK_GUIDE = """Check kinds, and what each one decides:
 - route: node's routing table has (expect present) or does not have (expect absent) a route for exactly this network. Needs prefix.
 - bgp_session: node's BGP session with remote_ip is established. Needs remote_ip. Batfish can only establish sessions whose both ends are in the snapshot.
 - reachability: every packet matching the headers that starts at node is delivered (expect success) or is not (expect failure). Set enter_interface so interface ACLs apply to it. Needs dst_ips.
+- forwarding: a property of the paths all devices' routing gives a whole prefix, for requirements about forwarding to a prefix, transit devices or load sharing. Needs prefix and property; expect present or absent. reachability: some path from node ends at a device that accepts the prefix. isolation: node takes part in forwarding for the prefix but no path is accepted. waypointing: every path passes waypoint. load_balancing: node uses exactly next_hops next-hop devices.
 Use one check per distinct property.
 
 After the policy: a route_policy permit check can also say what every permitted route looks like when it leaves the policy: output_local_pref, output_med, output_communities (carries it, or with ! does not) and output_as_path (a regular expression over space-separated AS numbers). Use them for requirements about what a policy sets, adds, removes or prepends: "customer routes get local-pref 200 and community 65001:100" is one permit check with communities scoped to the customer routes, output_local_pref 200 and output_communities 65001:100. Batfish proves it for every route in the space.
@@ -124,7 +136,16 @@ def spec_errors(check: Check, inv: dict[str, dict[str, list[str]]]) -> list[str]
     if node is None:
         errors.append(f"{label}: no device named {check.node!r}. Devices: {', '.join(sorted(inv))}")
         return errors
-    if check.kind == "filter":
+    if check.kind == "forwarding":
+        if check.property not in PROPERTIES or not check.prefix:
+            errors.append(f"{label}: property and prefix are required")
+        else:
+            errors += _space_errors(label, lambda: ip_network(check.prefix))
+        if check.property == "waypointing" and check.waypoint not in inv:
+            errors.append(f"{label}: waypoint must be a device in the snapshot, not {check.waypoint!r}")
+        if check.property == "load_balancing" and (check.next_hops or 0) < 2:
+            errors.append(f"{label}: load_balancing needs next_hops of at least 2")
+    elif check.kind == "filter":
         if not check.filter or check.filter not in node["filters"]:
             errors.append(f"{label}: {check.node} has no filter {check.filter!r}. It has: {', '.join(node['filters'])}")
     elif check.kind == "route_policy":
@@ -298,7 +319,7 @@ def _uncovered_flow(bf: Any, base: str, candidate: str, row: Any, relevant: list
     for box in uncovered[:MAX_UNCOVERED_SEARCHES]:
         frame = (
             bf.q.searchFilters(
-                nodes=row["Node"], filters=row["Filter_Name"], headers=HeaderConstraints(**spaces.header_fields(box)), action=target
+                nodes=specifiers.node(row["Node"]), filters=row["Filter_Name"], headers=HeaderConstraints(**spaces.header_fields(box)), action=target
             )
             .answer(snapshot=candidate)
             .frame()
@@ -312,7 +333,7 @@ def _uncovered_flow(bf: Any, base: str, candidate: str, row: Any, relevant: list
         elif getattr(flow, "icmpType", None) is not None:
             fields.update(icmpTypes=[flow.icmpType], icmpCodes=[flow.icmpCode])
         test = (
-            bf.q.testFilters(nodes=row["Node"], filters=row["Filter_Name"], headers=HeaderConstraints(**fields))
+            bf.q.testFilters(nodes=specifiers.node(row["Node"]), filters=row["Filter_Name"], headers=HeaderConstraints(**fields))
             .answer(snapshot=base)
             .frame()
         )
@@ -346,13 +367,18 @@ def _flow(flow: Any) -> str:
     return f"{flow.ipProtocol} {flow.srcIp}{port(flow.srcPort)} -> {flow.dstIp}{port(flow.dstPort)}"
 
 
-def _run(bf: Any, check: Check, snapshot: str) -> tuple[bool, str]:
+def _run(bf: Any, check: Check, snapshot: str, forwarding: Any = None) -> tuple[bool, str]:
     """Returns (holds, evidence). Evidence is a counterexample when the check does not hold."""
+    if check.kind == "forwarding":
+        graphs = forwarding()
+        found = graphs.holds(check.property, check.node, check.prefix, check.waypoint, check.next_hops)
+        return found == (check.expect == "present"), graphs.describe(check.node, check.prefix) + "."
+
     if check.kind == "filter":
         opposite = "deny" if check.expect == "permit" else "permit"
         for headers in _header_spaces(check):
             frame = (
-                bf.q.searchFilters(nodes=check.node, filters=check.filter, headers=headers, action=opposite)
+                bf.q.searchFilters(nodes=specifiers.node(check.node), filters=check.filter, headers=headers, action=opposite)
                 .answer(snapshot=snapshot)
                 .frame()
             )
@@ -379,7 +405,7 @@ def _run(bf: Any, check: Check, snapshot: str) -> tuple[bool, str]:
         ]
         inputs = BgpRouteConstraints(prefix=prefixes, communities=communities or None)
         frame = (
-            bf.q.searchRoutePolicies(nodes=check.node, policies=check.policy, inputConstraints=inputs, action=opposite)
+            bf.q.searchRoutePolicies(nodes=specifiers.node(check.node), policies=check.policy, inputConstraints=inputs, action=opposite)
             .answer(snapshot=snapshot)
             .frame()
         )
@@ -391,7 +417,7 @@ def _run(bf: Any, check: Check, snapshot: str) -> tuple[bool, str]:
         for constraints, words in _output_violations(check):
             frame = (
                 bf.q.searchRoutePolicies(
-                    nodes=check.node, policies=check.policy, inputConstraints=inputs,
+                    nodes=specifiers.node(check.node), policies=check.policy, inputConstraints=inputs,
                     outputConstraints=BgpRouteConstraints(**constraints), action="permit",
                 )  # fmt: skip
                 .answer(snapshot=snapshot)
@@ -405,14 +431,14 @@ def _run(bf: Any, check: Check, snapshot: str) -> tuple[bool, str]:
         return True, holds + (f"; every permitted route leaves {'; '.join(wanted)}." if wanted else ".")
 
     if check.kind == "route":
-        frame = bf.q.routes(nodes=check.node, network=check.prefix).answer(snapshot=snapshot).frame()
+        frame = bf.q.routes(nodes=specifiers.node(check.node), network=check.prefix).answer(snapshot=snapshot).frame()
         if frame.empty:
             return check.expect == "absent", f"{check.node} has no route for {check.prefix}."
         row = frame.iloc[0]
         return check.expect == "present", f"{check.node} has {row['Protocol']} route {row['Network']} via {row['Next_Hop']}."
 
     if check.kind == "bgp_session":
-        frame = bf.q.bgpSessionStatus(nodes=check.node).answer(snapshot=snapshot).frame()
+        frame = bf.q.bgpSessionStatus(nodes=specifiers.node(check.node)).answer(snapshot=snapshot).frame()
         rows = frame[frame["Remote_IP"].astype(str) == check.remote_ip]
         if rows.empty:
             return False, f"{check.node} has no BGP session configured with {check.remote_ip}."
@@ -422,7 +448,8 @@ def _run(bf: Any, check: Check, snapshot: str) -> tuple[bool, str]:
     if check.kind == "reachability":
         from pybatfish.datamodel.flow import PathConstraints
 
-        start = f"@enter({check.node}[{check.enter_interface}])" if check.enter_interface else check.node
+        device = specifiers.node(check.node)
+        start = f"@enter({device}[{check.enter_interface}])" if check.enter_interface else device
         opposite = "FAILURE" if check.expect == "success" else "SUCCESS"
         for headers in _header_spaces(check):
             frame = (
@@ -443,6 +470,8 @@ def _run(bf: Any, check: Check, snapshot: str) -> tuple[bool, str]:
 def run_checks(bf: Any, checks: list[dict[str, Any]], snapshot: str) -> list[dict[str, Any]]:
     """Run each check on one parsed model. Status is pass, fail, or error when it could not be decided."""
     inv = inventory_of(bf, snapshot)
+    # Built once, and only when a check needs it.
+    forwarding = cache(lambda: Forwarding(bf, snapshot))
     results = []
     for index, raw in enumerate(checks):
         check = Check(**raw)
@@ -451,7 +480,7 @@ def run_checks(bf: Any, checks: list[dict[str, Any]], snapshot: str) -> list[dic
             status, evidence = "error", " ".join(problems)
         else:
             try:
-                holds, evidence = _run(bf, check, snapshot)
+                holds, evidence = _run(bf, check, snapshot, forwarding)
                 status = "pass" if holds else "fail"
             except Exception as error:  # noqa: BLE001 - one undecidable check must not hide the others
                 status, evidence = "error", f"{type(error).__name__}: {error}"[:500]
@@ -484,6 +513,22 @@ def unreachable_filter_lines(bf: Any, snapshot: str, name: str) -> list[dict[str
                         + (" Its action differs from theirs, so it was probably meant to apply." if row.get("Different_Action") else ""),
         })  # fmt: skip
     return findings
+
+
+def silenced_lines(bf: Any, base: str, candidate: str, report: dict[str, Any], changed: list[str]) -> list[dict[str, str]]:
+    """Filter lines on the changed devices that some packet reaches in the current model and none does in the candidate."""
+    nodes = sorted({node for f in report["files"] if f["path"] in changed for node in f["nodes"]})
+    if not nodes:
+        return []
+
+    def unreachable(snapshot: str) -> dict[tuple[str, str], str]:
+        frame = bf.q.filterLineReachability(nodes=", ".join(map(specifiers.node, nodes))).answer(snapshot=snapshot).frame()
+        return {(str(source), str(r["Unreachable_Line"])): "; ".join(str(b) for b in r["Blocking_Lines"] or [])
+                for _, r in frame.iterrows() for source in r["Sources"]}  # fmt: skip
+
+    before = unreachable(base)
+    return [{"text": line, "where": source, "evidence": f"Earlier lines now catch everything it matched: {blocking}."}
+            for (source, line), blocking in unreachable(candidate).items() if (source, line) not in before]  # fmt: skip
 
 
 def inventory_of(bf: Any, snapshot: str) -> dict[str, dict[str, list[str]]]:
@@ -519,6 +564,20 @@ def _guard(name: str, compare) -> dict[str, Any]:
         return _effect(name, "review", f"Could not be compared: {type(error).__name__}: {error}"[:400])
 
 
+def _already_unmodeled(bf: Any, base: str, candidate: str, base_report: dict, candidate_report: dict) -> bool:
+    """Whether every line Batfish newly fails to recognize is one it already skips in the current configs."""
+    if {f["path"]: f["status"] for f in candidate_report["files"] if f["status"] == "FAILED"}.keys() - {
+        f["path"] for f in base_report["files"] if f["status"] == "FAILED"}:  # fmt: skip
+        return False
+
+    def lines(snapshot: str) -> set[str]:
+        frame = bf.q.parseWarning().answer(snapshot=snapshot).frame()
+        return {" ".join(str(text).split()) for text in frame["Text"]} if not frame.empty else set()
+
+    known, now = lines(base), lines(candidate)
+    return bool(now) and now <= known
+
+
 def side_effects(
     bf: Any,
     base: str,
@@ -538,7 +597,11 @@ def side_effects(
     parsed = [Check(**c) for c in checks]
     named_policies = {(c["node"], c["policy"]) for c in checks if c["kind"] == "route_policy"}
     changed_nodes = {node for f in candidate_report["files"] if f["path"] in changed for node in f["nodes"]}
-    routing_in_scope = any(c["kind"] in ("route", "route_policy", "bgp_session") for c in checks)
+    routing_in_scope = any(c["kind"] in ("route", "route_policy", "bgp_session", "forwarding") for c in checks)
+    # A forwarding requirement names a symptom. The structure at fault may be any
+    # filter or policy, so those differences go to the reviewer, and what must
+    # not happen is judged on forwarding itself by lost_paths.
+    asked = [c for c in checks if c["kind"] == "forwarding"]
 
     def parsing() -> dict[str, Any]:
         before = {f["path"]: f["status"] for f in base_report["files"]}
@@ -550,6 +613,9 @@ def side_effects(
         key = lambda i: (i["type"], i["details"], i.get("lineText"))  # noqa: E731
         known = {key(i) for i in base_report["issues"]}
         new = [f"{i['details']}" + (f" ({i['lineText']})" if i.get("lineText") else "") for i in candidate_report["issues"] if key(i) not in known]
+        if worse and not new and _already_unmodeled(bf, base, candidate, base_report, candidate_report):
+            return _effect("Parsing", "review", "The candidate adds lines that Batfish does not model. Devices in the current "
+                           "configs already use the same lines, so it treats them alike.", worse)
         if worse or new:
             return _effect("Parsing", "fail", "The candidate parses less cleanly than the current configs.", worse + new)
         return _effect("Parsing", "pass", "The candidate parses as cleanly as the current configs.")
@@ -579,7 +645,7 @@ def side_effects(
         lost = sorted(established(base) - established(candidate))
         if lost:
             return _effect(
-                "BGP sessions", "fail", "Sessions that are established now would not be.",
+                "BGP sessions", "review" if asked else "fail", "Sessions that are established now would not be.",
                 [f"{node} with {remote}" for node, remote in lost],
             )
         return _effect("BGP sessions", "pass", "Every established BGP session stays established.")
@@ -602,6 +668,8 @@ def side_effects(
             relevant = [c for c in parsed if c.kind == "filter" and (c.node, c.filter) == key]
             leak = _uncovered_flow(bf, base, candidate, r, relevant)
             (unrequested if leak else inside).append(f"{text}; {leak}" if leak else text)
+        if asked:
+            return _effect("Filters", "review", "Filters change. Confirm each one is part of the repair.", outside + unrequested + inside)
         if outside or unrequested:
             summary = (
                 "Filters change in ways no check asked for."
@@ -618,12 +686,12 @@ def side_effects(
         before, after = inventory_of(bf, base), inventory_of(bf, candidate)
         outside, unrequested, inside = [], [], []
         for node in sorted(changed_nodes):
-            was = {p for p in before.get(node, {}).get("policies", []) if not p.startswith("~")}
-            now = {p for p in after.get(node, {}).get("policies", []) if not p.startswith("~")}
-            for policy in sorted(was | now):
-                if policy in was and policy in now:
+            old_names = {p for p in before.get(node, {}).get("policies", []) if not p.startswith("~")}
+            new_names = {p for p in after.get(node, {}).get("policies", []) if not p.startswith("~")}
+            for policy in sorted(old_names | new_names):
+                if policy in old_names and policy in new_names:
                     frame = (
-                        bf.q.compareRoutePolicies(nodes=node, policy=policy)
+                        bf.q.compareRoutePolicies(nodes=specifiers.node(node), policy=policy)
                         .answer(snapshot=candidate, reference_snapshot=base)
                         .frame()
                     )
@@ -652,8 +720,11 @@ def side_effects(
                             unrequested.append(text + " (no check asked for this)")
                     continue
                 else:
-                    text = f"{node} {policy}: {'removed' if policy in was else 'added'}"
+                    text = f"{node} {policy}: {'removed' if policy in old_names else 'added'}"
                 (inside if (node, policy) in named_policies else outside).append(text)
+        if asked and (outside or unrequested):
+            return _effect("Routing policies", "review", "Routing policies change. Confirm each one is part of the repair.",
+                           outside + unrequested + inside)
         if outside or unrequested:
             summary = (
                 "Routing policies change in ways no check asked for."
@@ -694,6 +765,34 @@ def side_effects(
             samples,
         )
 
+    def lost_paths() -> dict[str, Any]:
+        """Prefixes a device reaches now and would not afterwards.
+
+        A mistake can also open paths by accident, and undoing it closes them, so
+        a few lost paths are for the reviewer. Losing many, and more than are gained, is damage.
+        """
+        now, then = Forwarding(bf, base), Forwarding(bf, candidate)
+        before, after = now.reachable_pairs(), then.reachable_pairs()
+        lost, gained = sorted(before - after), len(after - before)
+        closing = [c for c in asked if (c["property"], c["expect"]) in (("reachability", "absent"), ("isolation", "present"))]
+        unwanted = {c["prefix"] for c in closing}
+        unasked = [pair for pair in lost if pair[1] not in unwanted]
+        # Stricter than unasked: the request names neither this device's path nor its loss. A repair has to explain these.
+        listed = {(c["node"].lower(), c["prefix"]) for c in closing}
+        unlisted = [pair for pair in lost if (pair[0].lower(), pair[1]) not in listed]
+        text = lambda pair: f"{pair[0]} no longer reaches {pair[1]}: {then.describe(*pair)}"  # noqa: E731
+        if unasked:
+            return {**_effect("Lost paths", "fail" if len(unasked) > max(gained, MAX_LOST_SHARE * len(before)) else "review",
+                              f"{len(unasked)} path(s) that no requirement mentions would be lost, and {gained} gained. "
+                              "Confirm that the lost ones existed only because of the mistake.", [text(p) for p in unasked]),
+                    "unlisted": len(unlisted)}
+        if lost:
+            # The ones to explain come first, since only some items are shown.
+            order = [*unlisted, *(p for p in lost if p not in unlisted)]
+            return {**_effect("Lost paths", "review", "Paths are lost only to prefixes that should not be reachable.", [text(p) for p in order]),
+                    "unlisted": len(unlisted)}
+        return _effect("Lost paths", "pass", "Every device still reaches every prefix it reaches now.")
+
     return [
         _guard("Parsing", parsing),
         _guard("References", references),
@@ -702,4 +801,5 @@ def side_effects(
         _guard("Routing policies", policies),
         _guard("Routing tables", routes),
         _guard("Forwarding", forwarding),
+        *([_guard("Lost paths", lost_paths)] if asked else []),
     ]

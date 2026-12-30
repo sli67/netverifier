@@ -57,7 +57,7 @@ def overview(bf: Any, files: dict[str, str] | None = None, parsed_files: list[di
         if not r["Active"] or not prefixes:
             continue
         device["addressed"] += 1
-        if r.get("Description"):
+        if isinstance(r.get("Description"), str) and r["Description"].strip():
             descriptions[(node, name)] = str(r["Description"])
         for prefix in prefixes:
             try:
@@ -190,8 +190,10 @@ def render(view: dict | None) -> str:
         examples = "; ".join(f"{l['a_if']} <-> {l['b_if']} {l['subnet']}" for l in group[:LINK_EXAMPLES])
         more = f"; and {len(group) - LINK_EXAMPLES} more" if len(group) > LINK_EXAMPLES else ""
         described = sorted({l["description"] for l in group if l["description"]})
-        label = f' described as "{described[0][:60]}"' + (f" and {len(described) - 1} other ways" if len(described) > 1 else "")
-        lines.append(f"- {a} <-> {b}: {len(group)} ({examples}{more})" + (label if described else ""))
+        label = f' described as "{described[0][:60]}"' if described else ""
+        if len(described) > 1:
+            label += f" and {len(described) - 1} other ways"
+        lines.append(f"- {a} <-> {b}: {len(group)} ({examples}{more}){label}")
     if len(pairs) > MAX_PAIRS:
         lines.append(f"[{len(pairs) - MAX_PAIRS} more device pairs not shown]")
     if view["segments"]:

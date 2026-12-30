@@ -8,6 +8,8 @@ each step starts and finishes.
 import hashlib
 import logging
 import tempfile
+from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +21,7 @@ from langgraph.types import Command
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from . import agent, batfish, checks, docs, handlers, jobs, storage, workflow
+from . import agent, batfish, checks, docs, forwarding, handlers, jobs, storage, workflow
 from .structured import StructuredError, make_ask
 from .config import Config
 from .jobs import Job
@@ -31,9 +33,10 @@ RUN_FAILED = "The run stopped because of an internal error. Start it again."
 RUN_ABANDONED = "The worker stopped responding during this run. Start it again."
 # Steps in one run, counting every repair round. Far above what a run needs.
 RECURSION_LIMIT = 60
-# Agent steps for a run's investigation. Lower than in chat: it only gathers
-# what the checks need, and the checks themselves are run by code afterwards.
-INVESTIGATE_STEPS = 40
+# Each tool round takes two graph steps. Reserve the last model call
+# for the answer from gathered evidence, even when every turn used tools.
+INVESTIGATE_CALLS = 8
+INVESTIGATE_STEPS = 2 * (INVESTIGATE_CALLS - 1)
 
 
 class Cancelled(Exception):
@@ -153,6 +156,17 @@ def run(config: Config, conn: psycopg.Connection, s3, job: Job, model: BaseChatM
             except agent.AgentGaveUp:
                 return "The investigation used all its steps without reaching findings.", []
 
+        def repair(task: str, try_change: Any, show_forwarding: Any, max_calls: int) -> tuple[str, list[dict[str, Any]]]:
+            return agent.repair(model, live, task, try_change, show_forwarding, max_calls,
+                                lambda update: jobs.set_progress(side, job, update))
+
+        # What a repair's lookups show: its working copy, starting from the current configs.
+        live = replace(ctx)
+
+        @lru_cache(maxsize=2)
+        def paths(snapshot: str) -> forwarding.Forwarding:
+            return forwarding.Forwarding(bf, snapshot)
+
         def make_candidate(number: int, new_files: dict[str, str], summary: str, diff: str) -> dict[str, Any]:
             entries = []
             for path in sorted(new_files):
@@ -195,7 +209,13 @@ def run(config: Config, conn: psycopg.Connection, s3, job: Job, model: BaseChatM
             side_effects=lambda candidate, specs: checks.side_effects(
                 bf, base, candidate["snapshot"], base_report, candidate["report"], specs, candidate["changed"]
             ),
+            silenced_lines=lambda candidate: checks.silenced_lines(
+                bf, base, candidate["snapshot"], candidate["report"], candidate["changed"]
+            ),
             make_candidate=make_candidate,
+            repair=repair,
+            look_at=lambda new_files, candidate: live.look_at(new_files, candidate, ctx),
+            show_forwarding=lambda prefix: paths(live.snapshot or base).table(prefix),
             progress=publish,
             describe=lambda name: agent.describe_structure(ctx, name),
             code_findings=lambda name: checks.unreachable_filter_lines(bf, base, name),

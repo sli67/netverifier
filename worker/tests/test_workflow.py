@@ -24,7 +24,7 @@ class Script:
         self.answers = {name: list(queue) for name, queue in answers.items()}
         self.asked = []
 
-    def ask(self, schema, system, user):
+    def ask(self, schema, system, user, *, budget=None):
         self.asked.append((schema.__name__, system + "\n" + user))
         return self.answers[schema.__name__].pop(0)
 
@@ -96,7 +96,8 @@ def test_change_run_proposes_validates_and_waits_for_approval():
     assert waiting(graph, cfg) == (("approve",), [{"kind": "approval", "candidate_hash": "hash-1"}])
     values = graph.get_state(cfg).values
     assert stages == [
-        "clarify", "investigate", "plan_checks", "baseline", "review_checks", "review_checks", "propose", "validate", "report",
+        "clarify", "investigate", "plan_checks", "baseline", "review_checks", "review_checks", "propose", "validate",
+        "existing_rules", "report",
     ]  # fmt: skip (review_checks reports again when resumed)
     assert values["checks_confirmed_by"] == "owner"
     assert values["baseline"][0]["status"] == "fail"
@@ -312,6 +313,80 @@ def test_a_report_request_stops_before_investigating():
     assert workflow.CHECKABLE in script.asked[0][1] and "never one about the verification itself" in script.asked[0][1]
 
 
+def test_unresolved_change_uses_investigation_before_rejecting():
+    script = Script(Clarified=[Clarified(not_checkable="The policy name is missing.")], CheckPlan=[PLAN])
+    graph, cfg, stages, stored = make(script)
+    intent = "Restore the service for the branch in the interface description."
+    graph.invoke({**CHANGE, "intent": intent}, cfg)
+    values = graph.get_state(cfg).values
+    assert values["requirements"] == [{"id": "R1", "text": intent}]
+    assert "investigate" in stages and "plan_checks" in stages
+    assert waiting(graph, cfg)[0] == ("review_checks",)
+    assert not stored
+
+
+def test_report_only_in_change_mode_still_stops():
+    script = Script(Clarified=[Clarified(not_checkable="Just a report.")])
+    graph, cfg, stages, _ = make(script)
+    with pytest.raises(workflow.WorkflowError):
+        graph.invoke({**CHANGE, "intent": "List all routing policies."}, cfg)
+    assert stages == ["clarify"]
+
+
+def test_retry_keeps_partial_progress_and_rechecks_the_whole_change():
+    files = {"a": "bad A", "b": "bad B", "other": "unchanged"}
+    specs = [workflow.Check(**{**CHECK, "node": n}) for n in ("a", "b")]
+    script = Script(
+        Clarified=[REQS], CheckPlan=[CheckPlan(checks=specs)],
+        Proposal=[proposal(Edit(path=n, search=files[n], replace="fixed")) for n in ("a", "b")],
+    )
+    evaluated = []
+
+    def run_checks(specs, candidate):
+        current = candidate["files"] if candidate else files
+        evaluated.append(current)
+        return [{**result("pass" if current[s["node"]] == "fixed" else "fail")[0], "index": i}
+                for i, s in enumerate(specs)]
+
+    deps = workflow.Deps(
+        ask=script.ask, investigate=lambda task: ("", []), files=files,
+        parsed_files=[{**PARSED[0], "path": n, "nodes": [n]} for n in files],
+        inventory={n: INVENTORY["edge"] for n in files},
+        run_checks=run_checks, side_effects=lambda c, specs: CLEAN,
+        make_candidate=lambda n, data, summary, diff: {
+            "id": str(n), "content_hash": str(n), "files": data, "changed": [p for p in files if data[p] != files[p]],
+        },
+    )
+    graph = workflow.build(deps, InMemorySaver())
+    cfg = {"configurable": {"thread_id": "partial"}}
+    graph.invoke(CHANGE, cfg)
+    graph.invoke(Command(resume={"drop": [], "by": "owner"}), cfg)
+    assert evaluated == [files, {**files, "a": "fixed"}, {**files, "a": "fixed", "b": "fixed"}]
+    working = script.prompts("Proposal")[1].split("Working files to edit:")[1]
+    assert "=== a ===\nfixed" in working and "=== b ===\nbad B" in working and "other" not in working
+    state = graph.get_state(cfg)
+    assert state.next == ("approve",)
+    assert state.values["attempts"][-1]["diff"] == workflow.unified_diff(files, evaluated[-1])
+    assert "draft" not in workflow.public(state.values)
+
+
+def test_large_routing_repair_prioritizes_checked_and_investigated_devices(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(workflow, "MAX_PROMPT_FILE_CHARS", 12)
+    files = {"a": "unrelated", "b": "peer", "c": "edge", "d": "core"}
+    deps = SimpleNamespace(files=files, parsed_files=[{**PARSED[0], "path": "c"}])
+    state = {
+        "checks": [{"node": "edge", "kind": "route"}],
+        "baseline": [{"index": 0, "status": "fail"}],
+        "steps": [{"tool": "read_config", "args": {"path": "b"}},
+                  {"tool": "read_config", "args": {"ranges": [{"path": "d"}]}}],
+    }
+    prompt = workflow._prompt_files(deps, state, files)
+    assert "unrelated" not in prompt
+    assert all(name in prompt for name in ("peer", "edge", "core"))
+
+
 def test_with_no_checks_the_findings_are_the_answer():
     script = Script(Clarified=[REQS], CheckPlan=[CheckPlan(uncheckable=[{"requirement": "R1", "reason": "no kind fits"}])])
     graph, cfg, _, _ = make(script)
@@ -357,3 +432,154 @@ def test_audit_of_an_unknown_name_stops_at_once():
     with pytest.raises(workflow.WorkflowError) as error:
         graph.invoke({"mode": "audit", "intent": "Audit NOPE", "target": "NOPE"}, {"configurable": {"thread_id": "x"}})
     assert "Nothing named 'NOPE'" in str(error.value)
+
+
+@pytest.mark.parametrize("effect", ["changed", "unavailable", "missing"])
+def test_user_routing_freeze_overrides_generated_checks(effect):
+    route = workflow.Check(requirement="R1", kind="route", node="edge", prefix="198.51.100.8/32",
+                           description="Invented route requirement", expect="present")
+    plan = CheckPlan(checks=[workflow.Check(**CHECK), route])
+    script = Script(Clarified=[REQS], CheckPlan=[plan], Proposal=[proposal(GOOD_EDIT)] * 3)
+    effects = [] if effect == "missing" else [
+        {"name": "Routing tables", "status": "review", "summary": effect, "items": []}
+    ]
+    graph, cfg, _, _ = make(script, effects=effects)
+    intent = "Fix GUEST. Leave interface settings and routing unchanged."
+    graph.invoke({**CHANGE, "intent": intent}, cfg)
+    graph.invoke(Command(resume={"drop": [], "by": "owner"}), cfg)
+    state = graph.get_state(cfg)
+    assert state.next == ()
+    assert state.values["outcome"] == "not_validated"
+    assert "Routing tables" in state.values["attempts"][0]["problem"]
+    assert intent in script.prompts("CheckPlan")[0] and intent in script.prompts("Proposal")[0]
+
+
+@pytest.mark.parametrize("intent,expected", [
+    ("Block guest traffic. Do not change routing.", True),
+    ("Keep all routes unchanged.", True),
+    ("Leave interface settings and routing unchanged.", True),
+    ("Routing must remain unchanged.", True),
+    ("Leave archive, core and all routing unchanged.", True),
+    ("Do not change staff access or routing.", True),
+    ("Do not change routing policies on the other router.", False),
+    ("Fix routing and leave ACLs unchanged.", False),
+    ("Change the route-map to export customer routes.", False),
+])
+def test_recognize_explicit_routing_freeze(intent, expected):
+    assert workflow.routing_frozen({"intent": intent}) is expected
+
+
+def test_routing_freeze_allows_unchanged_table():
+    effects = [{"name": "Routing tables", "status": "pass", "summary": "Unchanged", "items": []}]
+    script = Script(Clarified=[REQS], CheckPlan=[PLAN], Proposal=[proposal(GOOD_EDIT)])
+    graph, cfg, _, _ = make(script, effects=effects)
+    graph.invoke({**CHANGE, "intent": "Fix GUEST. Keep routing unchanged."}, cfg)
+    graph.invoke(Command(resume={"drop": [], "by": "owner"}), cfg)
+    assert graph.get_state(cfg).next == ("approve",)
+
+
+# --- rules already in the configs ---------------------------------------------
+
+NOTED = {"edge.cfg": "! Guests must never reach 10.0.0.0/8.\n! uplink\n" + FILES["edge.cfg"] + " remark printers stay reachable from one site at least\n"}
+RULE = dict(CHECK, requirement="W1")
+
+
+def with_notes(script, monkeypatch, results, silenced=()):
+    """A graph over configs with notes in them. results[description] is (status now, status on the candidate)."""
+    graph, cfg, stages, _ = make(script)
+    monkeypatch.setitem(FILES, "edge.cfg", NOTED["edge.cfg"])
+
+    def rebuild(deps):
+        plain = deps.run_checks
+
+        def run_checks(checks, candidate):
+            if any(c["requirement"] == "R1" for c in checks):
+                return plain(checks, candidate)
+            return [{**result(results[c["description"]][bool(candidate)])[0], "index": i, "description": c["description"]}
+                    for i, c in enumerate(checks)]  # fmt: skip
+
+        deps.run_checks, deps.silenced_lines = run_checks, lambda candidate: list(silenced)
+        return deps
+
+    build = workflow.build
+    monkeypatch.setattr(workflow, "build", lambda deps, saver: build(rebuild(deps), saver))
+    graph, cfg, stages, _ = make(script)
+    start_change(graph, cfg)
+    return graph, cfg, stages
+
+
+def change_script(*plans):
+    return Script(Clarified=[REQS], CheckPlan=[PLAN], Proposal=[proposal(GOOD_EDIT)], RulePlan=list(plans))
+
+
+def rule_plan(*checks, notes=(1,)):
+    return workflow.RulePlan(rules=[workflow.Rule(id="W1", notes=list(notes))], checks=[workflow.RuleCheck(**c) for c in checks])
+
+
+def test_a_passing_change_that_breaks_a_written_rule_waits_with_a_warning(monkeypatch):
+    script = change_script(rule_plan(dict(RULE, description="a"), dict(RULE, description="b")))
+    graph, cfg, stages = with_notes(script, monkeypatch, {"a": ("pass", "pass"), "b": ("pass", "fail")})
+    values = graph.get_state(cfg).values
+    assert waiting(graph, cfg)[0] == ("approve",) and stages[-2:] == ["existing_rules", "report"]
+    [rule] = values["rules"]
+    assert (rule["status"], rule["text"], rule["where"]) == ("broken", "Guests must never reach 10.0.0.0/8.", "edge.cfg line 1")
+    assert rule["evidence"].startswith("b: ")
+    assert "goes against 1 rule" in values["headline"] and values["candidate"] is None
+    assert workflow.public(values)["rules"] == values["rules"]
+    # The model that reads the rules sees neither the request nor the change.
+    prompt = script.prompts("RulePlan")[0]
+    assert "block guests from 10/8" not in prompt and "uplink (" not in prompt and proposal(GOOD_EDIT).summary not in prompt.splitlines()
+    assert "2. printers stay reachable from one site at least (edge.cfg line 6)" in prompt
+
+
+@pytest.mark.parametrize("now, then, expected", [
+    ({"a": "pass", "b": "pass"}, {"a": "fail", "b": "pass"}, "kept"),  # one of the two is enough
+    ({"a": "pass", "b": "fail"}, {"a": "fail", "b": "fail"}, "broken"),
+    ({"a": "fail", "b": "fail"}, {"a": "fail", "b": "fail"}, "unknown"),  # not true before the change either
+    ({"a": "pass", "b": "fail"}, {"a": "error", "b": "fail"}, "unknown"),
+])  # fmt: skip
+def test_one_alternative_is_enough_and_only_a_rule_that_held_can_break(monkeypatch, now, then, expected):
+    script = change_script(rule_plan(*(dict(RULE, description=d, either="x") for d in "ab"), notes=(2,)))
+    graph, cfg, _ = with_notes(script, monkeypatch, {d: (now[d], then[d]) for d in "ab"})
+    values = graph.get_state(cfg).values
+    assert [r["status"] for r in values["rules"]] == [expected]
+    assert ("goes against" in values["headline"]) == (expected == "broken")
+
+
+def test_a_rule_with_a_part_that_already_fails_is_not_reported_as_kept(monkeypatch):
+    script = change_script(rule_plan(dict(RULE, description="a"), dict(RULE, description="b")))
+    graph, cfg, _ = with_notes(script, monkeypatch, {"a": ("pass", "pass"), "b": ("fail", "fail")})
+    [rule] = graph.get_state(cfg).values["rules"]
+    assert rule["status"] == "unknown" and rule["evidence"].startswith("Part of it")
+    assert "goes against" not in graph.get_state(cfg).values["headline"]
+
+
+def test_rules_that_cannot_be_read_or_checked_are_listed_never_counted_as_kept(monkeypatch):
+    bad = rule_plan(dict(RULE, filter="NO-SUCH"))
+    script = change_script(bad, bad)
+    graph, cfg, _ = with_notes(script, monkeypatch, {})
+    [rule] = graph.get_state(cfg).values["rules"]
+    assert rule["status"] == "unknown" and "No Batfish check" in rule["evidence"]
+    assert "NO-SUCH" in script.prompts("RulePlan")[1]
+    assert waiting(graph, cfg)[0] == ("approve",)
+
+
+def test_an_unusable_answer_about_rules_does_not_fail_the_run(monkeypatch):
+    script = change_script()
+    ask = script.ask
+
+    def broken(schema, *args, **kwargs):
+        if schema is workflow.RulePlan:
+            raise workflow.StructuredError("no usable answer")
+        return ask(schema, *args, **kwargs)
+
+    script.ask = broken
+    graph, cfg, _ = with_notes(script, monkeypatch, {})
+    [rule] = graph.get_state(cfg).values["rules"]
+    assert rule["status"] == "unknown" and "could not be read" in rule["text"]
+
+
+def test_a_line_the_change_silences_is_a_warning_unless_the_change_added_it(monkeypatch):
+    lines = [{"text": t, "where": "edge: GUEST", "evidence": "e"} for t in ("20 deny ip any 10.0.0.0 0.255.255.255", "5 permit tcp any any")]
+    graph, cfg, _ = with_notes(change_script(workflow.RulePlan()), monkeypatch, {}, lines)
+    assert [(r["kind"], r["status"], r["text"]) for r in graph.get_state(cfg).values["rules"]] == [("line", "broken", lines[0]["text"])]

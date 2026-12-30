@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, ApiError, type CheckResult, type Deployment, type LabPhase, type Run, type RunAttempt, type RunSummary, type SideEffect } from "./api";
+import { api, ApiError, type CheckResult, type Deployment, type ExistingRule, type LabPhase, type Run, type RunAttempt, type RunSummary, type SideEffect } from "./api";
 import { useAuth } from "./auth";
 import { formatDateTime, progressText } from "./format";
 
@@ -23,6 +23,7 @@ const STEPS: { key: string; label: string; working: string; modes: Mode[] }[] = 
   { key: "review_checks", label: "Confirm checks", working: "Taking your review of the checks", modes: ["change", "audit"] },
   { key: "propose", label: "Propose", working: "Drafting a configuration change", modes: ["change"] },
   { key: "validate", label: "Validate", working: "Checking the candidate on Batfish", modes: ["change"] },
+  { key: "existing_rules", label: "Existing rules", working: "Checking the change against rules already in the configs", modes: ["change"] },
   { key: "report", label: "Report", working: "Summing up", modes: ALL },
   { key: "approve", label: "Approve", working: "Waiting for an approver", modes: ["change"] },
 ];
@@ -324,6 +325,7 @@ export function RunPanel({
         <Attempt key={attempt.round} attempt={attempt} open={attempt === attempts.at(-1)} />
       ))}
 
+      {validated && state.rules && <ExistingRules rules={state.rules} />}
       {run.status === "waiting_approval" && validated?.content_hash && (
         <Decision run={run} candidateHash={validated.content_hash} onDone={reload} />
       )}
@@ -552,6 +554,37 @@ function Effects({ effects }: { effects: SideEffect[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+/** What the change does to rules the configs already hold. Broken ones are a warning, right above the decision. */
+function ExistingRules({ rules }: { rules: ExistingRule[] }) {
+  const broken = rules.filter((r) => r.status === "broken");
+  const unknown = rules.filter((r) => r.status === "unknown");
+  const kept = rules.length - broken.length - unknown.length;
+  return (
+    <>
+      {broken.length > 0 && (
+        <div className="run-warning" role="alert">
+          <strong>This change goes against rules already in the configs</strong>
+          <ul className="run-list">
+            {broken.map((r, i) => (
+              <li key={i}>
+                {r.kind === "written" ? "It breaks this rule: " : "This line no longer has any effect: "}
+                <strong>{r.text}</strong> <span className="muted small">({r.where})</span>
+                <p className="muted small wrap">{r.evidence}</p>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {(kept > 0 || unknown.length > 0) && (
+        <p className="muted small">
+          {kept > 0 && `Rules written in the configs that still hold: ${kept}. `}
+          {unknown.length > 0 && `Not checked: ${unknown.map((r) => (r.where ? `${r.text} (${r.where})` : r.text)).join("; ")}`}
+        </p>
+      )}
+    </>
   );
 }
 
