@@ -29,4 +29,4 @@ build-backend = "hatchling.build"
 packages = ["verifier_worker"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "evals"]
