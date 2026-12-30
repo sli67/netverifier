@@ -582,30 +582,31 @@ def repair(
     model: BaseChatModel,
     ctx: Context,
     task: str,
-    try_change: Callable[[str, list[dict[str, str]], int | None], tuple[str, bool]],
+    try_change: Callable[[str, list[dict[str, str]], int | None, str], tuple[str, bool]],
     show_forwarding: Callable[[str], str],
     max_calls: int,
     progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """One conversation that investigates, tries edits, and sees what code measured about each.
 
-    try_change(summary, edits, from_try) judges a candidate and returns the
+    try_change(summary, edits, from_try, lost_paths_reason) judges a candidate and returns the
     verdict as text and whether it passed. It records its own attempts, so what
     the model says at the end decides nothing. Returns (closing summary, steps).
     """
 
     @tool("try_change")
-    def change(summary: str, edits: list[ChangeEdit], from_try: int | None = None) -> str:
+    def change(summary: str, edits: list[ChangeEdit], from_try: int | None = None, lost_paths_reason: str = "") -> str:
         """Replace lines in a working copy of the configs and have Batfish judge the result.
 
         Edits add to those of the latest try. To take edits back, set from_try to the number of
         an earlier try, or 0 for the original files: everything done after it is gone, and these
-        edits apply on top. With from_try and no edits, the working copy only goes back. summary
-        says in one or two sentences what is wrong and what these edits do. Nothing is deployed.
+        edits apply on top. Send your next edits in that same call: going back alone uses a turn. summary
+        says in one or two sentences what is wrong and what these edits do. lost_paths_reason is only
+        for when a verdict asks for it. Nothing is deployed.
         """
         nonlocal tried, passed
         tried = True
-        verdict, ok = try_change(summary, [e.model_dump() for e in edits], from_try)
+        verdict, ok = try_change(summary, [e.model_dump() for e in edits], from_try, lost_paths_reason)
         passed = passed or ok
         seen.clear()  # the working copy may have changed, so the same lookup can answer differently
         return _truncate(verdict, MAX_STRUCTURE_OUTPUT_CHARS)

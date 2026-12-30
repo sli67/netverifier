@@ -118,6 +118,8 @@ class World:
 
         def side_effects(candidate, specs):
             bad = "harm" in candidate["files"]["a.cfg"]
+            if "quiet" in candidate["files"]["a.cfg"]:  # a loss small enough for review, which the request does not mention
+                return [dict(name="Lost paths", status="review", summary="lost", items=["b no longer reaches x"], unlisted=2)]
             return [dict(name="Lost paths", status="fail" if bad else "pass", summary="lost", items=["x"] if bad else [])]
 
         def make_candidate(number, files, summary, diff):
@@ -126,8 +128,8 @@ class World:
 
         def repair(task, try_change, show, calls):
             self.asked.append(task)
-            for edits, from_try in self.script:
-                self.seen.append(try_change("why", [dict(path="a.cfg", section="", search=s, replace=r) for s, r in edits], from_try)[0])
+            for edits, from_try, *reason in self.script:
+                self.seen.append(try_change("why", [dict(path="a.cfg", section="", search=s, replace=r) for s, r in edits], from_try, *reason)[0])
             return "done", []
 
         def no_model(*a, **k):
@@ -169,6 +171,34 @@ def test_a_passing_change_outranks_a_later_experiment():
 def test_a_change_that_loses_paths_is_never_offered():
     state = World([([("bad", "good harm")], None)]).run()
     assert state.next == () and state.values["outcome"] == "not_validated"
+
+
+def test_an_unmentioned_lost_path_needs_a_reason_before_a_change_passes():
+    world = World([([("bad", "good quiet")], None)])
+    state = world.run()
+    assert "NOT accepted" in world.seen[0] and "2 path(s)" in world.seen[0] and "from_try 1" in world.seen[0]
+    assert state.next == () and "loses 2 working path(s) without a reason" in state.values["headline"]
+
+
+def test_the_reason_for_a_lost_path_reaches_the_reviewer():
+    for from_try in (1, None):
+        world = World([([("bad", "good quiet")], None), ([], from_try, "It existed only through the mistake.")])
+        state = world.run()
+        last = state.values["attempts"][-1]
+        assert state.next == ("approve",) and last["passed"] and len(state.values["attempts"]) == 1
+        assert "It existed only through the mistake." in last["side_effects"][0]["summary"]
+
+
+def test_a_reason_counts_only_for_a_change_that_was_measured():
+    world = World([([("bad", "good quiet")], None, "Trust me.")])
+    assert world.run().next == () and "Trust me." not in str(world.seen)
+    world = World([([("keep", "quiet")], None), ([], 1, "Fine.")])  # nothing is fixed yet, so there is nothing to excuse
+    assert world.run().next == () and "passes" not in world.seen[1]
+
+
+def test_a_repair_that_keeps_the_paths_replaces_one_that_lost_them():
+    state = World([([("bad", "good quiet")], None), ([("bad", "good")], 0)]).run()
+    assert state.next == ("approve",) and "quiet" not in state.values["attempts"][-1]["diff"]
 
 
 def test_wrong_edits_change_nothing_and_no_try_is_not_a_success():

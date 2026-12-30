@@ -52,6 +52,7 @@ MAX_ROUNDS = 3
 REPAIR_CALLS = 30
 # Lines of check results shown to the model at once.
 MAX_RESULT_LINES = 40
+MAX_REASON = 600
 # A section up to this long is shown whole when an edit does not match it.
 MAX_SECTION_LINES = 25
 # Times a person may send the checks back to be rewritten.
@@ -865,8 +866,11 @@ Working files to edit:
         current = 0
         passing: dict[str, Any] | None = None
 
-        def try_change(summary: str, edits: list[dict[str, str]], from_try: int | None) -> tuple[str, bool]:
+        def try_change(summary: str, edits: list[dict[str, str]], from_try: int | None, lost_paths_reason: str = "") -> tuple[str, bool]:
             nonlocal current, passing
+            reason = lost_paths_reason.strip()
+            if reason and not edits and from_try is None:
+                from_try = current
             if from_try is not None and from_try not in versions:
                 return f"There is no try {from_try} to go back to. Available: {', '.join(map(str, versions))} (0 is the original).", False
             source = versions[current if from_try is None else from_try][0]
@@ -882,9 +886,17 @@ Working files to edit:
                 current = same
                 _, stored, attempt = versions[same]
                 deps.look_at(files, stored)
+                if attempt and attempt.get("unexplained") and reason and not edits:
+                    # The reviewer decides whether the reason is good. Code only makes sure that there is one.
+                    lost = next(e for e in attempt["side_effects"] if e["name"] == "Lost paths")
+                    lost["summary"] += f" The agent's reason for losing them: {reason[:MAX_REASON]}"
+                    attempt.update(passed=True, problem="", unexplained=0)
+                    passing = attempt
+                    return f"Try {same} passes. Your reason goes to the reviewer. Finish with a short summary.", True
                 held = len(_passed_indices(attempt["validation"] if attempt else state["baseline"]))
                 name = f"try {same}" if same else "the original files"
-                again = " That was already measured. Look something up or try a different edit." if edits else ""
+                again = (" That was already measured. Look something up or try a different edit." if edits else
+                         " Going back alone used a turn. Next time, send your next edits in the same call as from_try.")
                 return (f"The working copy is now the same as {name}, where {held} of {len(state['checks'])} requested properties hold.{again}",
                         bool(attempt and attempt["passed"]))
             number = len(attempts) + 1
@@ -896,6 +908,10 @@ Working files to edit:
                 attempts.append({"round": number, "summary": summary, "diff": diff, "passed": False, "problem": problem})
                 return problem + "\nThe working copy keeps its previous content.", False
             attempt = judge(state, {"round": number, "summary": summary, "diff": diff, **stored})
+            unexplained = next((e.get("unlisted", 0) for e in attempt["side_effects"] if e["name"] == "Lost paths"), 0)
+            if attempt["passed"] and unexplained:
+                attempt.update(passed=False, unexplained=unexplained,
+                               problem=f"{unexplained} working path(s) that the request does not mention would be lost, with no reason given.")
             attempts.append(attempt)
             versions[number] = (files, stored, attempt)
             current = number
@@ -921,6 +937,13 @@ Working files to edit:
                     "This change passes. Finish with a short summary, unless your evidence shows another definite fault "
                     "that these properties do not exercise, or an edit here that the repair does not need. Then try once more, right away."
                 )
+            elif attempt.get("unexplained"):
+                lines.append(
+                    f"This change is NOT accepted yet. Every requested property holds, but {unexplained} path(s) that work now and that "
+                    "the request does not mention would be lost. That is damage, unless they existed only because of the mistake. "
+                    "Look for an edit that meets the request and keeps them. Only if your evidence shows that they should go, call "
+                    f"try_change with from_try {number}, no edits, and lost_paths_reason saying why for the devices concerned."
+                )
             else:
                 lines.append("This change is NOT accepted yet.")
             lines.append("Edits so far, relative to the original files:\n" + diff)
@@ -945,7 +968,7 @@ How to work:
 - Work from the symptom to the device where forwarding first goes wrong (show_forwarding, routes, sessions and adjacencies), then read that device's configuration and compare it with its neighbors and with peers in the same role. The listed properties are a sample of what is broken.
 - Prefer evidence that something is inconsistent: two ends of a link or session that disagree, an identifier used twice, a statement every comparable device has and one lacks, a definition that nothing uses any more.
 - When restoring something that is missing, copy the form that comparable devices use.
-- Call try_change as soon as you have a well-supported mistake. Keep what helps. To take something back, set from_try to the try you want to return to. Change nothing else. After each try, the other tools show the files and network with your edits so far, so look again before the next one.
+- Call try_change as soon as you have a well-supported mistake. Keep what helps. To take something back, set from_try to the try you want to return to, and send your next edits in that same call. Change nothing else. After each try, the other tools show the files and network with your edits so far, so look again before the next one.
 - You have {REPAIR_CALLS} turns in total. Make independent lookups together in one turn, and try a change within the first third.
 - {UNTRUSTED}"""
         summary, steps = deps.repair(task, try_change, deps.show_forwarding, REPAIR_CALLS)
@@ -991,7 +1014,9 @@ How to work:
             headline = f"No proposed change passed validation after {len(attempts)} attempt(s)."
             if attempts[-1].get("partial"):
                 met = len(_passed_indices(attempts[-1]["validation"]))
-                headline += f" The best one is incomplete: it meets {met} of {len(results)} check(s)."
+                headline += (f" The best one meets every check but loses {attempts[-1]['unexplained']} working path(s) without a reason."
+                             if attempts[-1].get("unexplained") else
+                             f" The best one is incomplete: it meets {met} of {len(results)} check(s).")
         elif failing:
             outcome = "violated"
             headline = f"{failing} of {len(results)} check(s) do not hold on the current configs."

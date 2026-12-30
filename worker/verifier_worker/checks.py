@@ -758,16 +758,23 @@ def side_effects(
         now, then = Forwarding(bf, base), Forwarding(bf, candidate)
         before, after = now.reachable_pairs(), then.reachable_pairs()
         lost, gained = sorted(before - after), len(after - before)
-        unwanted = {c["prefix"] for c in asked
-                    if (c["property"], c["expect"]) in (("reachability", "absent"), ("isolation", "present"))}
+        closing = [c for c in asked if (c["property"], c["expect"]) in (("reachability", "absent"), ("isolation", "present"))]
+        unwanted = {c["prefix"] for c in closing}
         unasked = [pair for pair in lost if pair[1] not in unwanted]
+        # Stricter than unasked: the request names neither this device's path nor its loss. A repair has to explain these.
+        listed = {(c["node"].lower(), c["prefix"]) for c in closing}
+        unlisted = [pair for pair in lost if (pair[0].lower(), pair[1]) not in listed]
         text = lambda pair: f"{pair[0]} no longer reaches {pair[1]}: {then.describe(*pair)}"  # noqa: E731
         if unasked:
-            return _effect("Lost paths", "fail" if len(unasked) > max(gained, MAX_LOST_SHARE * len(before)) else "review",
-                           f"{len(unasked)} path(s) that no requirement mentions would be lost, and {gained} gained. "
-                           "Confirm that the lost ones existed only because of the mistake.", [text(p) for p in unasked])
+            return {**_effect("Lost paths", "fail" if len(unasked) > max(gained, MAX_LOST_SHARE * len(before)) else "review",
+                              f"{len(unasked)} path(s) that no requirement mentions would be lost, and {gained} gained. "
+                              "Confirm that the lost ones existed only because of the mistake.", [text(p) for p in unasked]),
+                    "unlisted": len(unlisted)}
         if lost:
-            return _effect("Lost paths", "review", "Paths are lost only to prefixes that should not be reachable.", [text(p) for p in lost])
+            # The ones to explain come first, since only some items are shown.
+            order = [*unlisted, *(p for p in lost if p not in unlisted)]
+            return {**_effect("Lost paths", "review", "Paths are lost only to prefixes that should not be reachable.", [text(p) for p in order]),
+                    "unlisted": len(unlisted)}
         return _effect("Lost paths", "pass", "Every device still reaches every prefix it reaches now.")
 
     return [
