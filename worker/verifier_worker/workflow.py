@@ -6,6 +6,7 @@
     baseline                    code runs the checks on the current configs
     review_checks               a person keeps, drops or corrects the checks (change and audit runs)
     propose -> validate (x3)    the model edits configs; code checks the candidate on Batfish
+    existing_rules              code checks a passing change against the rules the configs already state
     report                      code states the outcome
     approve                     a person accepts or rejects the exact candidate
 
@@ -22,7 +23,9 @@ The model never decides whether a check passed: baseline and validate are
 code, and they produce the verdicts.
 
 A change is only as good as the checks it is held to, and the model writes
-those, so a change run shows them to a person before proposing anything.
+those, so a change run shows them to a person before proposing anything. The
+same misreading of a request can end up in both, so existing_rules reads the
+configs on their own, without the request, and warns the person who approves.
 
 The run is checkpointed after every step, so it can wait for a person at
 ask_user, review_checks and approve, and resume in a later job.
@@ -41,11 +44,12 @@ from pydantic import BaseModel, Field
 from . import checks as checks_module
 from . import forwarding
 from .checks import CHECK_GUIDE, Check
-from .structured import CallBudget
+from .structured import CallBudget, StructuredError
 
 # Limit requests per visit. A human reply or review starts a fresh visit.
 CLARIFY_CALLS = 1
 PLAN_CALLS = 3
+RULE_CALLS = 2
 MAX_QUESTIONS = 3
 MAX_ROUNDS = 3
 # Model turns in one repair conversation.
@@ -60,6 +64,7 @@ MAX_CHECK_REVISIONS = 3
 # Attempts at getting a usable answer from the model within one step.
 MAX_TRIES = 3
 MAX_PROMPT_FILE_CHARS = 80_000
+MAX_NOTE_CHARS = 20_000
 
 
 class WorkflowError(Exception):
@@ -119,6 +124,25 @@ class CheckPlan(BaseModel):
     )
 
 
+class Rule(BaseModel):
+    id: str = Field(description="short id such as W1")
+    notes: list[int] = Field(description="numbers of the notes that state the rule, in order")
+
+
+class RuleCheck(Check):
+    either: str | None = Field(
+        None, description="for 'at least one of' rules: checks of one rule that share this label are alternatives, "
+        "and one of them holding is enough",
+    )  # fmt: skip
+
+
+class RulePlan(BaseModel):
+    """The rules that notes in the configs state, and checks for them."""
+
+    rules: list[Rule] = Field(default_factory=list)
+    checks: list[RuleCheck] = Field(default_factory=list, description="each check's requirement is a rule id")
+
+
 class Edit(BaseModel):
     path: str = Field(description="one of the snapshot's file paths")
     search: str = Field(description="text copied exactly from the file, including indentation; must occur once")
@@ -160,6 +184,8 @@ class RunState(TypedDict, total=False):
     attempts: Annotated[list[dict[str, Any]], operator.add]
     # The proposal being validated. Also holds its Batfish snapshot name and parse report.
     candidate: dict[str, Any] | None
+    # Rules already in the configs, held against the passing change: {"kind", "status", "text", "where", "evidence"}.
+    rules: list[dict[str, str]]
     # Internal edits for the best validated draft. Never a deployable candidate.
     draft: list[dict[str, str]]
     draft_round: int
@@ -188,6 +214,8 @@ class Deps:
     side_effects: Callable[[dict[str, Any], list[dict[str, Any]]], list[dict[str, Any]]]
     # make_candidate(round, files, summary, diff) stores and parses a candidate.
     make_candidate: Callable[[int, dict[str, str], str, str], dict[str, Any]]
+    # silenced_lines(candidate): filter lines that decide some packets now and would decide none.
+    silenced_lines: Callable[[dict[str, Any]], list[dict[str, str]]] = lambda candidate: []
     # repair(task, try_change, show_forwarding, max_calls) runs the repair conversation. None: use propose instead.
     repair: Callable[..., tuple[str, list[dict[str, Any]]]] | None = None
     # look_at(files, candidate) points the repair's lookups at its working copy. None: the original.
@@ -464,6 +492,10 @@ def _prompt_files(deps: Deps, state: RunState, files: dict[str, str]) -> str:
                     reads.add(args.get("path"))
                     reads.update(item.get("path") for item in args.get("ranges") or [] if isinstance(item, dict))
             paths += sorted((files.keys() & reads) - wanted)
+    return _file_blocks(files, paths)
+
+
+def _file_blocks(files: dict[str, str], paths: list[str]) -> str:
     blocks, used = [], 0
     for path in paths:
         text = files[path]
@@ -475,6 +507,22 @@ def _prompt_files(deps: Deps, state: RunState, files: dict[str, str]) -> str:
     return "\n\n".join(blocks)
 
 
+# A comment line, or the text of a remark or description.
+_NOTE = re.compile(r"\s*(?:[!#]+|//|/\*+)\s*(\S.*)|.*?\b(?:remark|description|annotate)\s+(\S.*)", re.IGNORECASE)
+
+
+def _notes(files: dict[str, str]) -> dict[str, list[str]]:
+    """What engineers wrote in the configs in words, and where. Names and labels of one or two words are left out."""
+    notes: dict[str, list[str]] = {}
+    for path in sorted(files):
+        for number, line in enumerate(files[path].splitlines(), start=1):
+            match = _NOTE.match(line)
+            text = _plain(match[1] or match[2]) if match else ""
+            if len(text.split()) > 2:
+                notes.setdefault(text, []).append(f"{path} line {number}")
+    return notes
+
+
 _CHANGE_REQUEST = re.compile(
     r"^\s*(?:(?:can|could|would) you\s+)?(?:please\s+)?"
     r"(?:fix|restore|change|configure|update|set|allow|block|deny|permit|prefer|ensure|add|remove|restrict|make)\b",
@@ -484,7 +532,7 @@ _CHANGE_REQUEST = re.compile(
 
 PUBLIC_KEYS = (
     "qa", "pending_question", "requirements", "assumptions", "findings", "steps", "checks",
-    "uncheckable", "baseline", "check_notes", "dropped_checks", "checks_confirmed_by", "attempts",
+    "uncheckable", "baseline", "check_notes", "dropped_checks", "checks_confirmed_by", "attempts", "rules",
     "headline", "decision", "target", "purpose", "code_findings",
 )  # fmt: skip
 
@@ -812,7 +860,8 @@ Working files to edit:
         deps.progress("validate")
         attempt = judge(state, candidate)
         results, effects, problems = attempt["validation"], attempt["side_effects"], attempt["problem"]
-        update = {"attempts": [attempt], "candidate": None}
+        # A passing candidate is kept for existing_rules.
+        update = {"attempts": [attempt], "candidate": candidate if attempt["passed"] else None}
         # Retain partial fixes only when every previously passing check still
         # passes and no side-effect guard failed. Start over on unsafe changes.
         if (problems and candidate.get("edits") and all(e["status"] != "fail" for e in effects)
@@ -981,11 +1030,112 @@ How to work:
             final["partial"] = not final["passed"]
             attempts.remove(final)
             attempts.append(final)
-        return {"attempts": attempts, "candidate": None, "findings": summary, "steps": steps}
+        stored = next((kept for _, kept, attempt in versions.values() if attempt is passing), None) if passing else None
+        return {"attempts": attempts, "candidate": stored, "findings": summary, "steps": steps}
 
     def after_validate(state: RunState) -> str:
         attempts = state["attempts"]
-        return "report" if attempts[-1]["passed"] or len(attempts) >= MAX_ROUNDS else "propose"
+        if attempts[-1]["passed"]:
+            return "existing_rules"
+        return "report" if len(attempts) >= MAX_ROUNDS else "propose"
+
+    def existing_rules(state: RunState) -> dict[str, Any]:
+        """Hold a passing change against the rules already in the configs. It goes to approval either way, with a warning."""
+        deps.progress("existing_rules")
+        candidate = state["candidate"]
+        current = {_plain(line) for text in deps.files.values() for line in text.splitlines()}
+        rules = [{"kind": "line", "status": "broken", **line} for line in deps.silenced_lines(candidate)
+                 if any(_plain(line["text"]) in known for known in current)]
+        return {"rules": rules + written_rules(candidate), "candidate": None}
+
+    def written_rules(candidate: dict[str, Any]) -> list[dict[str, str]]:
+        """Rules stated in comments, remarks and descriptions, and whether each still holds.
+
+        The model that writes their checks is told nothing about the request or the change. Otherwise the reading
+        of the request that led to the change could also excuse breaking a rule.
+        """
+        found = _notes(deps.files)
+        if not found:
+            return []
+        listed, used = [], 0
+        for text, places in found.items():
+            used += len(text)
+            if used > MAX_NOTE_CHARS:
+                break
+            listed.append((text, places))
+        report = lambda status, text, where, evidence: {  # noqa: E731
+            "kind": "written", "status": status, "text": text, "where": where, "evidence": evidence}
+        unread = ([report("unknown", "Some comments in the configs were not read.", "", f"{len(found) - len(listed)} did not fit.")]
+                  if len(listed) < len(found) else [])
+        system = f"""You find the rules that engineers wrote down in a network's configuration files, and write checks that Batfish will run for them. Code runs them; you only specify them.
+
+{CHECK_GUIDE}
+
+Rules:
+- A rule says in words what must always, never or only be the case. Skip notes that just name, locate or explain something.
+- Quote each rule by the numbers of its notes. Join notes that continue one sentence. Keep separate rules apart.
+- Each check's requirement is the id of its rule. A rule usually needs several checks: one for every device, filter or policy where it could be broken, including those where it holds today only because nothing allows the opposite.
+- "Only X may" is two things: X is permitted, and everything else is denied. That means other sources, and also anything else X might send. Write checks for both.
+- Where the wording leaves the scope open, take the strictest reading. Every check runs on the current files first, and one that fails there is ignored, so a check that is too strict costs nothing while a missing one hides a broken rule.
+- For "at least one of", give the alternatives the same label in either.
+- Use exact names from the inventory.
+- A rule about what a neighbor receives or whether something stays reachable is best checked at the result, such as that device's routes, when that device is among the files.
+- Return no rules when the notes state none.
+- {UNTRUSTED}"""
+        texts = list(enumerate(listed, start=1))
+        noted = {place.rsplit(" line ", 1)[0] for _, (_, places) in texts for place in places}
+        base = f"""Notes found in the files:
+{chr(10).join(f"{number}. {text} ({', '.join(places[:5])}{' ...' if len(places) > 5 else ''})" for number, (text, places) in texts)}
+
+Inventory:
+{checks_module.inventory_text(deps.inventory)}
+
+Files:
+{_file_blocks(deps.files, sorted(noted) + sorted(deps.files.keys() - noted))}"""
+
+        def problems_in(plan: RulePlan) -> list[str]:
+            known = {r.id for r in plan.rules}
+            wrong = [f"rule {r.id}: no such note" for r in plan.rules if not r.notes or not set(r.notes) <= set(range(1, len(listed) + 1))]
+            return wrong + [f"check {c.description!r}: unknown rule {c.requirement!r}" for c in plan.checks if c.requirement not in known] + [
+                error for c in plan.checks for error in checks_module.spec_errors(c, deps.inventory)]
+
+        user, plan, budget = base, None, CallBudget(RULE_CALLS)
+        try:
+            for _ in range(RULE_CALLS):
+                if not budget.remaining:
+                    break
+                plan = deps.ask(RulePlan, system, user, budget=budget)
+                if not (problems := problems_in(plan)):
+                    break
+                user = f"{base}\n\nYour previous answer had these problems. Return the full corrected answer:\n" + "\n".join(problems)
+        except StructuredError as error:
+            if plan is None:
+                return [*unread, report("unknown", "The rules written in the configs could not be read.", "", str(error)[:300])]
+        checks = [c.model_dump() for c in plan.checks if not checks_module.spec_errors(c, deps.inventory)]
+        before = deps.run_checks(checks, None) if checks else []
+        after = deps.run_checks(checks, candidate) if checks else []
+        out = []
+        for rule in plan.rules:
+            quoted = [listed[n - 1] for n in rule.notes if 0 < n <= len(listed)]
+            if not quoted:
+                continue
+            # Checks that share a label are alternatives. Only what holds now can be broken.
+            groups: dict[Any, list[int]] = {}
+            for i, c in enumerate(checks):
+                if c["requirement"] == rule.id:
+                    groups.setdefault(c["either"] or i, []).append(i)
+            held = [g for g in groups.values() if any(before[i]["status"] == "pass" for i in g)]
+            lost = [g for g in held if all(after[i]["status"] != "pass" for i in g)]
+            broken = [g for g in lost if all(after[i]["status"] == "fail" for i in g)]
+            shown = [after[i] for g in broken or lost for i in g]
+            # A part that already fails today says nothing about this change, so the rule as a whole was not confirmed.
+            status = "broken" if broken else "unknown" if lost or not held or len(held) < len(groups) else "kept"
+            evidence = (" ".join(f"{r['description'].rstrip('.')}: {r['evidence'].rstrip('.')}." for r in shown[:3]) if shown
+                        else "" if status == "kept" else "No Batfish check could be written for it." if not groups
+                        else "It does not hold in the current configs either, going by the checks written for it." if not held
+                        else "Part of it does not hold in the current configs either, so this change could not be judged against that part.")
+            out.append(report(status, " ".join(text for text, _ in quoted), quoted[0][1][0], evidence))
+        return unread + out
 
     def report(state: RunState) -> dict[str, Any]:
         deps.progress("report")
@@ -1009,6 +1159,8 @@ How to work:
         if attempts and attempts[-1]["passed"]:
             outcome = None
             headline = f"A change passed validation on attempt {len(attempts)} and is waiting for approval."
+            if broken := sum(r["status"] == "broken" for r in state.get("rules", [])):
+                headline += f" It goes against {broken} rule(s) already in the configs. Read the warning before you approve it."
         elif attempts:
             outcome = "not_validated"
             headline = f"No proposed change passed validation after {len(attempts)} attempt(s)."
@@ -1056,7 +1208,8 @@ How to work:
     graph = StateGraph(RunState)
     for name, step in (
         ("clarify", clarify), ("infer", infer), ("ask_user", ask_user), ("investigate", investigate), ("plan_checks", plan_checks),
-        ("baseline", baseline), ("review_checks", review_checks), ("propose", propose), ("validate", validate), ("repair", repair), ("report", report), ("approve", approve),
+        ("baseline", baseline), ("review_checks", review_checks), ("propose", propose), ("validate", validate), ("repair", repair),
+        ("existing_rules", existing_rules), ("report", report), ("approve", approve),
     ):  # fmt: skip
         graph.add_node(name, step)
     graph.add_conditional_edges(START, lambda s: "infer" if s.get("mode") == "audit" else "clarify", ["infer", "clarify"])
@@ -1073,8 +1226,10 @@ How to work:
     graph.add_conditional_edges("baseline", after_baseline, ["review_checks", "report"])
     graph.add_conditional_edges("review_checks", after_review, ["plan_checks", "propose", "repair", "report"])
     graph.add_edge("propose", "validate")
-    graph.add_edge("repair", "report")
-    graph.add_conditional_edges("validate", after_validate, ["propose", "report"])
+    graph.add_conditional_edges("repair", lambda s: "existing_rules" if s["attempts"][-1]["passed"] else "report",
+                                ["existing_rules", "report"])
+    graph.add_conditional_edges("validate", after_validate, ["propose", "existing_rules", "report"])
+    graph.add_edge("existing_rules", "report")
     graph.add_conditional_edges("report", after_report, ["approve", END])
     graph.add_edge("approve", END)
     return graph.compile(checkpointer=checkpointer)

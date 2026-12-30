@@ -209,6 +209,9 @@ def run(config: Config, conn: psycopg.Connection, s3, job: Job, model: BaseChatM
             side_effects=lambda candidate, specs: checks.side_effects(
                 bf, base, candidate["snapshot"], base_report, candidate["report"], specs, candidate["changed"]
             ),
+            silenced_lines=lambda candidate: checks.silenced_lines(
+                bf, base, candidate["snapshot"], candidate["report"], candidate["changed"]
+            ),
             make_candidate=make_candidate,
             repair=repair,
             look_at=lambda new_files, candidate: live.look_at(new_files, candidate, ctx),

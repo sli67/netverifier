@@ -96,7 +96,8 @@ def test_change_run_proposes_validates_and_waits_for_approval():
     assert waiting(graph, cfg) == (("approve",), [{"kind": "approval", "candidate_hash": "hash-1"}])
     values = graph.get_state(cfg).values
     assert stages == [
-        "clarify", "investigate", "plan_checks", "baseline", "review_checks", "review_checks", "propose", "validate", "report",
+        "clarify", "investigate", "plan_checks", "baseline", "review_checks", "review_checks", "propose", "validate",
+        "existing_rules", "report",
     ]  # fmt: skip (review_checks reports again when resumed)
     assert values["checks_confirmed_by"] == "owner"
     assert values["baseline"][0]["status"] == "fail"
@@ -475,3 +476,110 @@ def test_routing_freeze_allows_unchanged_table():
     graph.invoke({**CHANGE, "intent": "Fix GUEST. Keep routing unchanged."}, cfg)
     graph.invoke(Command(resume={"drop": [], "by": "owner"}), cfg)
     assert graph.get_state(cfg).next == ("approve",)
+
+
+# --- rules already in the configs ---------------------------------------------
+
+NOTED = {"edge.cfg": "! Guests must never reach 10.0.0.0/8.\n! uplink\n" + FILES["edge.cfg"] + " remark printers stay reachable from one site at least\n"}
+RULE = dict(CHECK, requirement="W1")
+
+
+def with_notes(script, monkeypatch, results, silenced=()):
+    """A graph over configs with notes in them. results[description] is (status now, status on the candidate)."""
+    graph, cfg, stages, _ = make(script)
+    monkeypatch.setitem(FILES, "edge.cfg", NOTED["edge.cfg"])
+
+    def rebuild(deps):
+        plain = deps.run_checks
+
+        def run_checks(checks, candidate):
+            if any(c["requirement"] == "R1" for c in checks):
+                return plain(checks, candidate)
+            return [{**result(results[c["description"]][bool(candidate)])[0], "index": i, "description": c["description"]}
+                    for i, c in enumerate(checks)]  # fmt: skip
+
+        deps.run_checks, deps.silenced_lines = run_checks, lambda candidate: list(silenced)
+        return deps
+
+    build = workflow.build
+    monkeypatch.setattr(workflow, "build", lambda deps, saver: build(rebuild(deps), saver))
+    graph, cfg, stages, _ = make(script)
+    start_change(graph, cfg)
+    return graph, cfg, stages
+
+
+def change_script(*plans):
+    return Script(Clarified=[REQS], CheckPlan=[PLAN], Proposal=[proposal(GOOD_EDIT)], RulePlan=list(plans))
+
+
+def rule_plan(*checks, notes=(1,)):
+    return workflow.RulePlan(rules=[workflow.Rule(id="W1", notes=list(notes))], checks=[workflow.RuleCheck(**c) for c in checks])
+
+
+def test_a_passing_change_that_breaks_a_written_rule_waits_with_a_warning(monkeypatch):
+    script = change_script(rule_plan(dict(RULE, description="a"), dict(RULE, description="b")))
+    graph, cfg, stages = with_notes(script, monkeypatch, {"a": ("pass", "pass"), "b": ("pass", "fail")})
+    values = graph.get_state(cfg).values
+    assert waiting(graph, cfg)[0] == ("approve",) and stages[-2:] == ["existing_rules", "report"]
+    [rule] = values["rules"]
+    assert (rule["status"], rule["text"], rule["where"]) == ("broken", "Guests must never reach 10.0.0.0/8.", "edge.cfg line 1")
+    assert rule["evidence"].startswith("b: ")
+    assert "goes against 1 rule" in values["headline"] and values["candidate"] is None
+    assert workflow.public(values)["rules"] == values["rules"]
+    # The model that reads the rules sees neither the request nor the change.
+    prompt = script.prompts("RulePlan")[0]
+    assert "block guests from 10/8" not in prompt and "uplink (" not in prompt and proposal(GOOD_EDIT).summary not in prompt.splitlines()
+    assert "2. printers stay reachable from one site at least (edge.cfg line 6)" in prompt
+
+
+@pytest.mark.parametrize("now, then, expected", [
+    ({"a": "pass", "b": "pass"}, {"a": "fail", "b": "pass"}, "kept"),  # one of the two is enough
+    ({"a": "pass", "b": "fail"}, {"a": "fail", "b": "fail"}, "broken"),
+    ({"a": "fail", "b": "fail"}, {"a": "fail", "b": "fail"}, "unknown"),  # not true before the change either
+    ({"a": "pass", "b": "fail"}, {"a": "error", "b": "fail"}, "unknown"),
+])  # fmt: skip
+def test_one_alternative_is_enough_and_only_a_rule_that_held_can_break(monkeypatch, now, then, expected):
+    script = change_script(rule_plan(*(dict(RULE, description=d, either="x") for d in "ab"), notes=(2,)))
+    graph, cfg, _ = with_notes(script, monkeypatch, {d: (now[d], then[d]) for d in "ab"})
+    values = graph.get_state(cfg).values
+    assert [r["status"] for r in values["rules"]] == [expected]
+    assert ("goes against" in values["headline"]) == (expected == "broken")
+
+
+def test_a_rule_with_a_part_that_already_fails_is_not_reported_as_kept(monkeypatch):
+    script = change_script(rule_plan(dict(RULE, description="a"), dict(RULE, description="b")))
+    graph, cfg, _ = with_notes(script, monkeypatch, {"a": ("pass", "pass"), "b": ("fail", "fail")})
+    [rule] = graph.get_state(cfg).values["rules"]
+    assert rule["status"] == "unknown" and rule["evidence"].startswith("Part of it")
+    assert "goes against" not in graph.get_state(cfg).values["headline"]
+
+
+def test_rules_that_cannot_be_read_or_checked_are_listed_never_counted_as_kept(monkeypatch):
+    bad = rule_plan(dict(RULE, filter="NO-SUCH"))
+    script = change_script(bad, bad)
+    graph, cfg, _ = with_notes(script, monkeypatch, {})
+    [rule] = graph.get_state(cfg).values["rules"]
+    assert rule["status"] == "unknown" and "No Batfish check" in rule["evidence"]
+    assert "NO-SUCH" in script.prompts("RulePlan")[1]
+    assert waiting(graph, cfg)[0] == ("approve",)
+
+
+def test_an_unusable_answer_about_rules_does_not_fail_the_run(monkeypatch):
+    script = change_script()
+    ask = script.ask
+
+    def broken(schema, *args, **kwargs):
+        if schema is workflow.RulePlan:
+            raise workflow.StructuredError("no usable answer")
+        return ask(schema, *args, **kwargs)
+
+    script.ask = broken
+    graph, cfg, _ = with_notes(script, monkeypatch, {})
+    [rule] = graph.get_state(cfg).values["rules"]
+    assert rule["status"] == "unknown" and "could not be read" in rule["text"]
+
+
+def test_a_line_the_change_silences_is_a_warning_unless_the_change_added_it(monkeypatch):
+    lines = [{"text": t, "where": "edge: GUEST", "evidence": "e"} for t in ("20 deny ip any 10.0.0.0 0.255.255.255", "5 permit tcp any any")]
+    graph, cfg, _ = with_notes(change_script(workflow.RulePlan()), monkeypatch, {}, lines)
+    assert [(r["kind"], r["status"], r["text"]) for r in graph.get_state(cfg).values["rules"]] == [("line", "broken", lines[0]["text"])]

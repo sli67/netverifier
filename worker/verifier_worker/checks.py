@@ -515,6 +515,22 @@ def unreachable_filter_lines(bf: Any, snapshot: str, name: str) -> list[dict[str
     return findings
 
 
+def silenced_lines(bf: Any, base: str, candidate: str, report: dict[str, Any], changed: list[str]) -> list[dict[str, str]]:
+    """Filter lines on the changed devices that some packet reaches in the current model and none does in the candidate."""
+    nodes = sorted({node for f in report["files"] if f["path"] in changed for node in f["nodes"]})
+    if not nodes:
+        return []
+
+    def unreachable(snapshot: str) -> dict[tuple[str, str], str]:
+        frame = bf.q.filterLineReachability(nodes=", ".join(map(specifiers.node, nodes))).answer(snapshot=snapshot).frame()
+        return {(str(source), str(r["Unreachable_Line"])): "; ".join(str(b) for b in r["Blocking_Lines"] or [])
+                for _, r in frame.iterrows() for source in r["Sources"]}  # fmt: skip
+
+    before = unreachable(base)
+    return [{"text": line, "where": source, "evidence": f"Earlier lines now catch everything it matched: {blocking}."}
+            for (source, line), blocking in unreachable(candidate).items() if (source, line) not in before]  # fmt: skip
+
+
 def inventory_of(bf: Any, snapshot: str) -> dict[str, dict[str, list[str]]]:
     frame = (
         bf.q.nodeProperties(properties="IP_Access_Lists,Routing_Policies,Interfaces").answer(snapshot=snapshot).frame()

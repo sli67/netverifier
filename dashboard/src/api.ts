@@ -109,6 +109,15 @@ export interface RunAttempt {
   problem: string;
 }
 
+export interface ExistingRule {
+  /** written: stated in a comment, remark or description. line: a filter line. */
+  kind: "written" | "line";
+  status: "broken" | "kept" | "unknown";
+  text: string;
+  where: string;
+  evidence: string;
+}
+
 export interface RunState {
   qa?: { question: string; answer: string }[];
   pending_question?: string;
@@ -125,6 +134,8 @@ export interface RunState {
   dropped_checks?: { requirement: string; description: string; by: string | null }[];
   checks_confirmed_by?: string;
   attempts?: RunAttempt[];
+  /** Rules already in the configs, held against the change that waits for approval. */
+  rules?: ExistingRule[];
   headline?: string;
   /** audit runs: what the structure appears meant to do, and problems Batfish found in it without a model. */
   purpose?: string;
